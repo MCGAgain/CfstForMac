@@ -1,0 +1,485 @@
+import AppKit
+import CFSpeedPoolCore
+import Foundation
+import Observation
+import UniformTypeIdentifiers
+
+@Observable
+@MainActor
+final class AppState {
+    var config: AppConfig
+    var entries: [PoolEntry] = []
+    var progress: TestProgressSnapshot = TestProgressSnapshot()
+    var directCheckStatus: DirectCheckStatus = .unchecked
+    var availableInterfaces: [PhysicalInterface] = []
+    var selectedEntryID: PoolEntry.ID?
+    var searchText: String = ""
+    var sortOrder: [KeyPathComparator<PoolEntry>] = [
+        KeyPathComparator(\.score, order: .reverse)
+    ]
+
+    var isLoopRunning: Bool = false
+    var isReverifyingManual: Bool = false
+    var isTestingURL: Bool = false
+    var testURLFeedback: String?
+    var isRefreshingOfficialIPs: Bool = false
+    var officialIPRefreshFeedback: String?
+
+    var useBuiltInDefaults: Bool = true
+    var customCIDRText: String = ""
+    var builtInCIDRCount: Int = 0
+    var activeCIDRCount: Int = 0
+
+    var lanShareAddress: String?
+    var errorMessage: String?
+    var statusToast: String?
+
+    private let poolStore: IPPoolStore
+    private let scheduler: LoopScheduler
+    private let lanShareServer: LANShareServer
+    private let networkClient = BoundNetworkClient()
+    private var sourceManager: IPSourceManager
+    private var toastTask: Task<Void, Never>?
+
+    init() {
+        let loadedConfig = (try? AppConfig.load()) ?? AppConfig()
+        let initialSourceManager = IPSourceManager(useBuiltInDefaults: true)
+        let initialPoolStore = IPPoolStore(config: loadedConfig)
+        let initialScheduler = LoopScheduler(
+            poolStore: initialPoolStore,
+            sourceManager: initialSourceManager,
+            config: loadedConfig
+        )
+        let initialLANShareServer = LANShareServer(poolStore: initialPoolStore)
+
+        self.config = loadedConfig
+        self.sourceManager = initialSourceManager
+        self.poolStore = initialPoolStore
+        self.scheduler = initialScheduler
+        self.lanShareServer = initialLANShareServer
+
+        if let defaultText = try? IPSourceManager.loadDefaultCIDRText() {
+            self.builtInCIDRCount = CIDRParser.parseBlocks(from: defaultText).count
+        }
+        self.activeCIDRCount = (try? initialSourceManager.activeBlocks().count) ?? builtInCIDRCount
+
+        TerminationCoordinator.shared.register(
+            scheduler: initialScheduler,
+            lanShareServer: initialLANShareServer,
+            poolStore: initialPoolStore
+        )
+
+        Task { [weak self] in
+            await self?.bootstrap()
+        }
+    }
+
+    // MARK: - Derived Data
+
+    var filteredAndSortedEntries: [PoolEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [PoolEntry]
+        if query.isEmpty {
+            filtered = entries
+        } else {
+            filtered = entries.filter { entry in
+                entry.ip.lowercased().contains(query)
+                    || entry.colo.lowercased().contains(query)
+            }
+        }
+        return filtered.sorted(using: sortOrder)
+    }
+
+    var rankByIP: [String: Int] {
+        var result: [String: Int] = [:]
+        result.reserveCapacity(entries.count)
+        for (index, entry) in entries.enumerated() {
+            result[entry.ip] = index + 1
+        }
+        return result
+    }
+
+    var coloFilterText: String {
+        get { config.coloFilter.joined(separator: ",") }
+        set {
+            let parsed = newValue
+                .split(whereSeparator: { $0 == "," || $0 == "，" || $0.isWhitespace })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+                .filter { !$0.isEmpty }
+            config.coloFilter = Array(NSOrderedSet(array: parsed)) as? [String] ?? parsed
+            applyConfigChange()
+        }
+    }
+
+    // MARK: - Bootstrap
+
+    private func bootstrap() async {
+        do {
+            try await poolStore.load()
+            entries = await poolStore.allEntries()
+        } catch {
+            errorMessage = "加载缓冲池失败: \(error.localizedDescription)"
+        }
+
+        refreshInterfaces()
+
+        await scheduler.setProgressHandler { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.handleProgressUpdate(snapshot)
+            }
+        }
+
+        if config.lanShareEnabled {
+            await syncLANShareServer()
+        }
+
+        await runDirectCheck()
+    }
+
+    private func handleProgressUpdate(_ snapshot: TestProgressSnapshot) {
+        progress = snapshot
+        directCheckStatus = snapshot.directStatus
+
+        switch snapshot.phase {
+        case .idle, .paused, .error:
+            Task { [weak self] in
+                guard let self else { return }
+                self.isLoopRunning = await self.scheduler.isLoopRunning()
+                await self.reloadEntries()
+            }
+        case .downloading, .reverifying, .coolingDown:
+            Task { [weak self] in
+                await self?.reloadEntries()
+            }
+        case .checkingDirect, .sampling, .probing:
+            break
+        }
+    }
+
+    private func reloadEntries() async {
+        entries = await poolStore.allEntries()
+    }
+
+    // MARK: - Actions
+
+    func refreshInterfaces() {
+        availableInterfaces = InterfaceDetector.detectPhysicalInterfaces()
+        if config.lanShareEnabled {
+            updateLANShareDisplayAddress()
+        }
+    }
+
+    func runDirectCheck() async {
+        directCheckStatus = .checking
+        let status = await scheduler.runDirectCheckOnly()
+        directCheckStatus = status
+    }
+
+    func toggleStartPause() {
+        Task {
+            let running = await scheduler.isLoopRunning()
+            if running {
+                await scheduler.pause()
+                isLoopRunning = false
+                showToast("已暂停循环测速")
+            } else {
+                errorMessage = nil
+                await scheduler.start()
+                isLoopRunning = true
+            }
+        }
+    }
+
+    func triggerReverifyNow() {
+        guard !isReverifyingManual else { return }
+        Task {
+            let running = await scheduler.isLoopRunning()
+            if running {
+                await scheduler.triggerReverifyNow()
+                showToast("已预约下一阶段立即复测池内旧 IP")
+            } else {
+                isReverifyingManual = true
+                await scheduler.triggerReverifyNow()
+                await reloadEntries()
+                isReverifyingManual = false
+                showToast("池内复测已完成")
+            }
+        }
+    }
+
+    func reverifySingle(ip: String) {
+        Task {
+            showToast("正在复测 \(ip)…")
+            let result = await scheduler.reverifySingleIP(ip: ip)
+            await reloadEntries()
+            if let result {
+                let speed = String(format: "%.2f", result.downloadSpeedMBps)
+                let latency = String(format: "%.1f", result.avgLatencyMs)
+                showToast("\(ip) 复测成功：\(speed) MB/s · \(latency) ms")
+            } else {
+                showToast("\(ip) 复测失败，已记录降权")
+            }
+        }
+    }
+
+    func togglePin(ip: String) {
+        Task {
+            do {
+                let pinned = try await poolStore.togglePin(ip: ip)
+                await reloadEntries()
+                if let pinned {
+                    showToast(pinned ? "已置顶 \(ip)" : "已取消置顶 \(ip)")
+                }
+            } catch {
+                errorMessage = "更新置顶状态失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func removeEntry(ip: String) {
+        Task {
+            do {
+                try await poolStore.remove(ip: ip)
+                await reloadEntries()
+                showToast("已移出 \(ip)")
+            } catch {
+                errorMessage = "移除条目失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func copyToPasteboard(_ text: String, toast: String? = nil) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        showToast(toast ?? "已复制 \(text)")
+    }
+
+    func exportCSV() {
+        Task {
+            let content = await poolStore.exportCSV()
+            presentSavePanel(
+                defaultFileName: "cfspeedpool.csv",
+                allowedTypes: [.commaSeparatedText],
+                content: content
+            )
+        }
+    }
+
+    func exportTXT(topN: Int? = nil) {
+        Task {
+            let content = await poolStore.exportTXT(top: topN)
+            let name = topN.map { "cfspeedpool_top\($0).txt" } ?? "cfspeedpool_ips.txt"
+            presentSavePanel(
+                defaultFileName: name,
+                allowedTypes: [.plainText],
+                content: content
+            )
+        }
+    }
+
+    private func presentSavePanel(
+        defaultFileName: String,
+        allowedTypes: [UTType],
+        content: String
+    ) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = defaultFileName
+        panel.allowedContentTypes = allowedTypes
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try AtomicFileWriter.write(Data(content.utf8), to: url)
+            showToast("已导出至 \(url.lastPathComponent)")
+        } catch {
+            errorMessage = "导出失败: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Config & Source Updates
+
+    func applyConfigChange() {
+        do {
+            try config.save()
+        } catch {
+            errorMessage = "保存配置失败: \(error.localizedDescription)"
+        }
+
+        let currentConfig = config
+        Task {
+            do {
+                try await poolStore.updateConfig(currentConfig, persist: true)
+            } catch {
+                self.errorMessage = "应用缓冲池配置失败: \(error.localizedDescription)"
+            }
+            await scheduler.updateConfig(currentConfig)
+            await reloadEntries()
+            await syncLANShareServer()
+        }
+    }
+
+    func applySourceChange() {
+        sourceManager.useBuiltInDefaults = useBuiltInDefaults
+        sourceManager.customCIDRText = customCIDRText
+        activeCIDRCount = (try? sourceManager.activeBlocks().count) ?? 0
+        let updated = sourceManager
+        Task {
+            await scheduler.updateSourceManager(updated)
+        }
+    }
+
+    func importIPFile(url: URL) {
+        let didStartAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let text = try IPSourceManager.loadCIDRText(from: url)
+            let validation = IPSourceManager.validate(text)
+            guard !validation.valid.isEmpty else {
+                errorMessage = "所选文件中未找到有效的 IP 或 CIDR"
+                return
+            }
+            if customCIDRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                customCIDRText = validation.valid.joined(separator: "\n")
+            } else {
+                customCIDRText += "\n" + validation.valid.joined(separator: "\n")
+            }
+            applySourceChange()
+            showToast("已导入 \(validation.valid.count) 条有效 IP/CIDR")
+        } catch {
+            errorMessage = "读取文件失败: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshOfficialIPsOnline() {
+        guard !isRefreshingOfficialIPs else { return }
+        isRefreshingOfficialIPs = true
+        officialIPRefreshFeedback = "正在拉取 Cloudflare 官方 IPv4 段…"
+
+        Task {
+            defer { isRefreshingOfficialIPs = false }
+            var fetchedText: String?
+
+            if let resolved = await InterfaceDetector.resolveNWInterface(preferredName: config.selectedInterfaceName) {
+                if let resp = try? await networkClient.httpGetText(
+                    ip: DirectCheckService.defaultTraceIP,
+                    port: 443,
+                    host: DirectCheckService.defaultTraceHost,
+                    path: "/ips-v4",
+                    timeoutMs: 8000,
+                    interface: resolved.interface
+                ), resp.header.statusCode == 200 {
+                    fetchedText = resp.body
+                }
+            }
+
+            if fetchedText == nil, let url = URL(string: "https://www.cloudflare.com/ips-v4") {
+                if let (data, response) = try? await URLSession.shared.data(from: url),
+                   let http = response as? HTTPURLResponse,
+                   http.statusCode == 200,
+                   let text = String(data: data, encoding: .utf8) {
+                    fetchedText = text
+                }
+            }
+
+            guard let text = fetchedText else {
+                officialIPRefreshFeedback = "拉取失败，请检查网络连接"
+                return
+            }
+
+            let validated = IPSourceManager.validate(text)
+            guard !validated.valid.isEmpty else {
+                officialIPRefreshFeedback = "未解析到有效官方段"
+                return
+            }
+
+            sourceManager.importedCIDRTexts = [validated.valid.joined(separator: "\n")]
+            activeCIDRCount = (try? sourceManager.activeBlocks().count) ?? validated.valid.count
+            let updated = sourceManager
+            await scheduler.updateSourceManager(updated)
+            officialIPRefreshFeedback = "已刷新 \(validated.valid.count) 个官方 IPv4 CIDR"
+            showToast("已在线刷新 \(validated.valid.count) 个官方 CIDR")
+        }
+    }
+
+    func testConfiguredURL() {
+        guard !isTestingURL else { return }
+        guard let url = URL(string: config.testURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.host != nil else {
+            testURLFeedback = "URL 格式无效，请输入完整 https:// 地址"
+            return
+        }
+
+        isTestingURL = true
+        testURLFeedback = "正在通过物理网卡直连测试…"
+
+        let port = config.port
+        let preferredInterface = config.selectedInterfaceName
+
+        Task {
+            defer { isTestingURL = false }
+            guard let resolved = await InterfaceDetector.resolveNWInterface(preferredName: preferredInterface) else {
+                testURLFeedback = "未检测到可用的物理网卡"
+                return
+            }
+
+            do {
+                let result = try await networkClient.downloadSpeedTest(
+                    ip: DirectCheckService.defaultTraceIP,
+                    port: port,
+                    url: url,
+                    durationSec: 3.0,
+                    interface: resolved.interface
+                )
+                let speedStr = String(format: "%.2f", result.downloadSpeedMBps)
+                testURLFeedback = "可用（\(resolved.info.name) · \(result.colo) · \(speedStr) MB/s）"
+            } catch {
+                testURLFeedback = "测速失败：\(error)"
+            }
+        }
+    }
+
+    // MARK: - LAN Share
+
+    private func syncLANShareServer() async {
+        if config.lanShareEnabled {
+            do {
+                let port = try await lanShareServer.start(port: config.lanSharePort)
+                let ip = LANShareServer.localLANIPv4Address(preferredInterfaceName: config.selectedInterfaceName) ?? "127.0.0.1"
+                lanShareAddress = "http://\(ip):\(port)"
+            } catch {
+                lanShareAddress = nil
+                errorMessage = "启动局域网共享失败: \(error)"
+            }
+        } else {
+            await lanShareServer.stop()
+            lanShareAddress = nil
+        }
+    }
+
+    private func updateLANShareDisplayAddress() {
+        Task {
+            if let port = await lanShareServer.listeningPort() {
+                let ip = LANShareServer.localLANIPv4Address(preferredInterfaceName: config.selectedInterfaceName) ?? "127.0.0.1"
+                lanShareAddress = "http://\(ip):\(port)"
+            }
+        }
+    }
+
+    // MARK: - Toast
+
+    func showToast(_ message: String) {
+        statusToast = message
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusToast = nil
+        }
+    }
+}
