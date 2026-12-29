@@ -51,7 +51,7 @@ public struct PoolEntry: Codable, Identifiable, Hashable, Sendable {
 }
 
 public struct PoolScorer: Sendable {
-    public static let adaptiveSpeedFloorMBps: Double = 2.0
+    public static let adaptiveSpeedFloorMBps: Double = 0.5
 
     /// Computes the P90 (90th percentile) using linear interpolation over finite non-negative values.
     public static func percentile90(of values: [Double]) -> Double {
@@ -66,7 +66,7 @@ public struct PoolScorer: Sendable {
         return valid[lowerIndex] + fraction * (valid[upperIndex] - valid[lowerIndex])
     }
 
-    /// Computes `speedReferenceMBps` for either manual or adaptive (`max(poolP90, 2.0)`) mode.
+    /// Computes `speedReferenceMBps` for either manual or adaptive (`max(poolP90, 0.5)`) mode.
     public static func computeSpeedReference(
         entries: [PoolEntry],
         mode: SpeedReferenceMode,
@@ -102,13 +102,14 @@ public struct PoolScorer: Sendable {
         let latencyNorm: Double
         if avgLatencyMs.isFinite && maxLatencyMs.isFinite && maxLatencyMs > 0.0 {
             let safeLatency = max(0.0, avgLatencyMs)
-            latencyNorm = max(0.0, min(1.0, 1.0 - safeLatency / maxLatencyMs))
+            let latencyScale = min(max(maxLatencyMs, 500.0), 1000.0)
+            latencyNorm = max(0.0, min(1.0, 1.0 - safeLatency / latencyScale))
         } else {
             latencyNorm = 0.0
         }
 
         let safeLoss = lossRate.isFinite ? max(0.0, min(1.0, lossRate)) : 1.0
-        let lossFactor = max(0.0, 1.0 - 2.0 * safeLoss)
+        let lossFactor = max(0.0, 1.0 - 3.0 * safeLoss)
 
         let safeWeight = speedWeight.isFinite ? max(0.0, min(1.0, speedWeight)) : 0.65
         let composite = 100.0 * (safeWeight * speedNorm + (1.0 - safeWeight) * latencyNorm) * lossFactor

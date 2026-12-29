@@ -27,8 +27,187 @@ struct SettingsView: View {
                     Label("局域网共享", systemImage: "bonjour")
                 }
         }
-        .frame(width: 580, height: 480)
+        .frame(width: 600, height: 540)
         .padding(8)
+    }
+}
+
+// MARK: - Reusable Editable Numeric Controls
+
+private struct EditableNumberField: View {
+    let title: String
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    var step: Int = 1
+    var unit: String? = nil
+    var zeroLabel: String? = nil
+
+    @State private var text: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        title: String,
+        value: Binding<Int>,
+        range: ClosedRange<Int>,
+        step: Int = 1,
+        unit: String? = nil,
+        zeroLabel: String? = nil
+    ) {
+        self.title = title
+        self._value = value
+        self.range = range
+        self.step = step
+        self.unit = unit
+        self.zeroLabel = zeroLabel
+        self._text = State(initialValue: "\(value.wrappedValue)")
+    }
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack(spacing: 6) {
+                if let zeroLabel, value == 0 {
+                    Text(zeroLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                TextField("", text: $text)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .monospacedDigit()
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 86)
+                    .focused($isFocused)
+                    .onSubmit { commitText() }
+                    .onChange(of: text) { _, newText in
+                        let trimmed = newText.trimmingCharacters(in: .whitespaces)
+                        if let parsed = Int(trimmed), range.contains(parsed), parsed != value {
+                            value = parsed
+                        }
+                    }
+                    .onChange(of: isFocused) { _, focused in
+                        if !focused {
+                            commitText()
+                        }
+                    }
+                    .onChange(of: value) { _, newValue in
+                        if Int(text.trimmingCharacters(in: .whitespaces)) != newValue {
+                            text = "\(newValue)"
+                        }
+                    }
+
+                if let unit {
+                    Text(unit)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 28, alignment: .leading)
+                }
+
+                Stepper("", value: $value, in: range, step: step)
+                    .labelsHidden()
+            }
+        }
+    }
+
+    private func commitText() {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if let parsed = Int(trimmed) {
+            let clamped = min(max(parsed, range.lowerBound), range.upperBound)
+            if value != clamped {
+                value = clamped
+            }
+            text = "\(clamped)"
+        } else {
+            text = "\(value)"
+        }
+    }
+}
+
+private struct EditableDoubleField: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var step: Double = 1.0
+    var unit: String? = nil
+    var fractionDigits: Int = 1
+
+    @State private var text: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double = 1.0,
+        unit: String? = nil,
+        fractionDigits: Int = 1
+    ) {
+        self.title = title
+        self._value = value
+        self.range = range
+        self.step = step
+        self.unit = unit
+        self.fractionDigits = fractionDigits
+        self._text = State(initialValue: Self.format(value.wrappedValue, fractionDigits: fractionDigits))
+    }
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack(spacing: 6) {
+                TextField("", text: $text)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .monospacedDigit()
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 86)
+                    .focused($isFocused)
+                    .onSubmit { commitText() }
+                    .onChange(of: text) { _, newText in
+                        let trimmed = newText.trimmingCharacters(in: .whitespaces)
+                        if let parsed = Double(trimmed), range.contains(parsed), abs(parsed - value) > 1e-9 {
+                            value = parsed
+                        }
+                    }
+                    .onChange(of: isFocused) { _, focused in
+                        if !focused {
+                            commitText()
+                        }
+                    }
+                    .onChange(of: value) { _, newValue in
+                        let parsed = Double(text.trimmingCharacters(in: .whitespaces))
+                        if parsed == nil || abs((parsed ?? 0) - newValue) > 1e-9 {
+                            text = Self.format(newValue, fractionDigits: fractionDigits)
+                        }
+                    }
+
+                if let unit {
+                    Text(unit)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 28, alignment: .leading)
+                }
+
+                Stepper("", value: $value, in: range, step: step)
+                    .labelsHidden()
+            }
+        }
+    }
+
+    private func commitText() {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if let parsed = Double(trimmed) {
+            let clamped = min(max(parsed, range.lowerBound), range.upperBound)
+            if abs(value - clamped) > 1e-9 {
+                value = clamped
+            }
+            text = Self.format(clamped, fractionDigits: fractionDigits)
+        } else {
+            text = Self.format(value, fractionDigits: fractionDigits)
+        }
+    }
+
+    private static func format(_ value: Double, fractionDigits: Int) -> String {
+        String(format: "%.\(fractionDigits)f", value)
     }
 }
 
@@ -104,50 +283,106 @@ private struct NetworkSettingsTab: View {
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "目标端口：\(appState.config.port)",
-                    value: $appState.config.port,
-                    in: 1...65535
-                )
-                .onChange(of: appState.config.port) { _, _ in
-                    appState.applyConfigChange()
+                VStack(alignment: .leading, spacing: 6) {
+                    EditableNumberField(
+                        title: "目标端口",
+                        value: $appState.config.port,
+                        range: 1...65535,
+                        step: 1
+                    )
+                    .onChange(of: appState.config.port) { _, _ in
+                        appState.applyConfigChange()
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("CF HTTPS 常用端口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        ForEach([443, 2053, 2083, 2087, 2096, 8443], id: \.self) { preset in
+                            Button("\(preset)") {
+                                appState.config.port = preset
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(appState.config.port == preset ? .accentColor : nil)
+                            .font(.caption.monospacedDigit())
+                        }
+                    }
                 }
 
-                Stepper(
-                    "阶段一并发数：\(appState.config.concurrency)",
+                EditableNumberField(
+                    title: "阶段一并发数",
                     value: $appState.config.concurrency,
-                    in: 20...500,
+                    range: 1...1000,
                     step: 10
                 )
                 .onChange(of: appState.config.concurrency) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "每轮 /24 抽样上限：\(appState.config.maxSamplePerRound == 0 ? "全量" : "\(appState.config.maxSamplePerRound)")",
+                EditableNumberField(
+                    title: "单 IP 探测次数",
+                    value: $appState.config.pingCount,
+                    range: 1...20,
+                    step: 1,
+                    unit: "次"
+                )
+                .onChange(of: appState.config.pingCount) { _, _ in
+                    appState.applyConfigChange()
+                }
+
+                EditableNumberField(
+                    title: "探测超时",
+                    value: $appState.config.pingTimeoutMs,
+                    range: 200...10000,
+                    step: 100,
+                    unit: "ms"
+                )
+                .onChange(of: appState.config.pingTimeoutMs) { _, _ in
+                    appState.applyConfigChange()
+                }
+
+                EditableNumberField(
+                    title: "每轮 /24 抽样上限",
                     value: $appState.config.maxSamplePerRound,
-                    in: 0...10000,
-                    step: 50
+                    range: 0...50000,
+                    step: 50,
+                    zeroLabel: "全量"
                 )
                 .onChange(of: appState.config.maxSamplePerRound) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "单 IP 下载时长：\(Int(appState.config.downloadDurationSec)) 秒",
+                EditableNumberField(
+                    title: "每轮下载测速数",
+                    value: $appState.config.downloadCount,
+                    range: 1...100,
+                    step: 1,
+                    unit: "个"
+                )
+                .onChange(of: appState.config.downloadCount) { _, _ in
+                    appState.applyConfigChange()
+                }
+
+                EditableDoubleField(
+                    title: "单 IP 下载时长",
                     value: $appState.config.downloadDurationSec,
-                    in: 3...20,
-                    step: 1
+                    range: 1...60,
+                    step: 1,
+                    unit: "秒",
+                    fractionDigits: 0
                 )
                 .onChange(of: appState.config.downloadDurationSec) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "轮次冷却时间：\(appState.config.roundCooldownSec) 秒",
+                EditableNumberField(
+                    title: "轮次冷却时间",
                     value: $appState.config.roundCooldownSec,
-                    in: 0...3600,
-                    step: 15
+                    range: 0...3600,
+                    step: 15,
+                    unit: "秒"
                 )
                 .onChange(of: appState.config.roundCooldownSec) { _, _ in
                     appState.applyConfigChange()
@@ -166,60 +401,65 @@ private struct PoolScoringSettingsTab: View {
     var body: some View {
         Form {
             Section("缓冲池容量与硬过滤") {
-                Stepper(
-                    "缓冲池容量 Top N：\(appState.config.poolCapacity)",
+                EditableNumberField(
+                    title: "缓冲池容量 Top N",
                     value: $appState.config.poolCapacity,
-                    in: 5...500,
+                    range: 5...500,
                     step: 5
                 )
                 .onChange(of: appState.config.poolCapacity) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "延迟上限：\(Int(appState.config.maxLatencyMs)) ms",
+                EditableDoubleField(
+                    title: "延迟上限",
                     value: $appState.config.maxLatencyMs,
-                    in: 50...2000,
-                    step: 25
+                    range: 50...9999,
+                    step: 25,
+                    unit: "ms",
+                    fractionDigits: 0
                 )
                 .onChange(of: appState.config.maxLatencyMs) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "延迟下限：\(Int(appState.config.minLatencyMs)) ms",
+                EditableDoubleField(
+                    title: "延迟下限",
                     value: $appState.config.minLatencyMs,
-                    in: 0...500,
-                    step: 10
+                    range: 0...5000,
+                    step: 10,
+                    unit: "ms",
+                    fractionDigits: 0
                 )
                 .onChange(of: appState.config.minLatencyMs) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                HStack {
-                    Text("最大丢包率")
-                    Spacer()
-                    Text(String(format: "%.0f%%", appState.config.maxLossRate * 100))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    Slider(value: $appState.config.maxLossRate, in: 0.0...0.5, step: 0.05)
-                        .frame(width: 180)
-                        .onChange(of: appState.config.maxLossRate) { _, _ in
-                            appState.applyConfigChange()
-                        }
+                EditableDoubleField(
+                    title: "最大丢包率",
+                    value: Binding(
+                        get: { appState.config.maxLossRate * 100.0 },
+                        set: { appState.config.maxLossRate = max(0.0, min(1.0, $0 / 100.0)) }
+                    ),
+                    range: 0...100,
+                    step: 5,
+                    unit: "%",
+                    fractionDigits: 0
+                )
+                .onChange(of: appState.config.maxLossRate) { _, _ in
+                    appState.applyConfigChange()
                 }
 
-                HStack {
-                    Text("最低下载速度")
-                    Spacer()
-                    Text(String(format: "%.1f MB/s", appState.config.minSpeedMBps))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    Slider(value: $appState.config.minSpeedMBps, in: 0.0...50.0, step: 0.5)
-                        .frame(width: 180)
-                        .onChange(of: appState.config.minSpeedMBps) { _, _ in
-                            appState.applyConfigChange()
-                        }
+                EditableDoubleField(
+                    title: "最低下载速度",
+                    value: $appState.config.minSpeedMBps,
+                    range: 0...500,
+                    step: 0.5,
+                    unit: "MB/s",
+                    fractionDigits: 1
+                )
+                .onChange(of: appState.config.minSpeedMBps) { _, _ in
+                    appState.applyConfigChange()
                 }
             }
 
@@ -241,7 +481,7 @@ private struct PoolScoringSettingsTab: View {
                 }
 
                 Picker("速度参考基准", selection: $appState.config.speedReferenceMode) {
-                    Text("自适应 max(池内 P90, 2.0 MB/s)").tag(SpeedReferenceMode.adaptive)
+                    Text("自适应 max(池内 P90, 0.5 MB/s)").tag(SpeedReferenceMode.adaptive)
                     Text("手动固定基准").tag(SpeedReferenceMode.manual)
                 }
                 .onChange(of: appState.config.speedReferenceMode) { _, _ in
@@ -249,11 +489,13 @@ private struct PoolScoringSettingsTab: View {
                 }
 
                 if appState.config.speedReferenceMode == .manual {
-                    Stepper(
-                        "手动速度基准：\(Int(appState.config.manualSpeedReferenceMBps)) MB/s",
+                    EditableDoubleField(
+                        title: "手动速度基准",
                         value: $appState.config.manualSpeedReferenceMBps,
-                        in: 2...200,
-                        step: 2
+                        range: 1...500,
+                        step: 2,
+                        unit: "MB/s",
+                        fractionDigits: 1
                     )
                     .onChange(of: appState.config.manualSpeedReferenceMBps) { _, _ in
                         appState.applyConfigChange()
@@ -262,22 +504,37 @@ private struct PoolScoringSettingsTab: View {
             }
 
             Section("防僵尸定期复测") {
-                Stepper(
-                    "每 \(appState.config.reverifyEveryNRounds) 轮探索后执行 1 轮复测",
+                EditableNumberField(
+                    title: "探索复测间隔",
                     value: $appState.config.reverifyEveryNRounds,
-                    in: 1...20
+                    range: 1...50,
+                    step: 1,
+                    unit: "轮"
                 )
                 .onChange(of: appState.config.reverifyEveryNRounds) { _, _ in
                     appState.applyConfigChange()
                 }
 
-                Stepper(
-                    "过期复测阈值：\(String(format: "%.1f", appState.config.staleHours)) 小时",
+                EditableDoubleField(
+                    title: "过期复测阈值",
                     value: $appState.config.staleHours,
-                    in: 0.5...24.0,
-                    step: 0.5
+                    range: 0.5...72.0,
+                    step: 0.5,
+                    unit: "小时",
+                    fractionDigits: 1
                 )
                 .onChange(of: appState.config.staleHours) { _, _ in
+                    appState.applyConfigChange()
+                }
+
+                EditableNumberField(
+                    title: "单次复测数量",
+                    value: $appState.config.reverifyBatchSize,
+                    range: 1...100,
+                    step: 1,
+                    unit: "个"
+                )
+                .onChange(of: appState.config.reverifyBatchSize) { _, _ in
                     appState.applyConfigChange()
                 }
             }
@@ -355,6 +612,7 @@ private struct IPSourceSettingsTab: View {
 
 private struct LANShareSettingsTab: View {
     @Bindable var appState: AppState
+    @State private var manualPeerInput: String = ""
 
     var body: some View {
         Form {
@@ -364,13 +622,14 @@ private struct LANShareSettingsTab: View {
                         appState.applyConfigChange()
                     }
 
-                Stepper(
-                    "监听端口：\(appState.config.lanSharePort)",
+                EditableNumberField(
+                    title: "监听端口",
                     value: Binding(
                         get: { Int(appState.config.lanSharePort) },
                         set: { appState.config.lanSharePort = UInt16(clamping: $0) }
                     ),
-                    in: 1024...65535
+                    range: 1024...65535,
+                    step: 1
                 )
                 .onChange(of: appState.config.lanSharePort) { _, _ in
                     appState.applyConfigChange()
@@ -390,8 +649,125 @@ private struct LANShareSettingsTab: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            Section("对端合并同步") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("自动发现的局域网对端 (Bonjour)")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Button {
+                            appState.refreshLANPeers()
+                        } label: {
+                            Label(appState.isDiscoveringLANPeers ? "扫描中…" : "刷新", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isDiscoveringLANPeers)
+                    }
+
+                    if appState.discoveredLANPeers.isEmpty {
+                        Text("暂未发现局域网内其他开启共享的 CFSpeedPool 实例")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(appState.discoveredLANPeers) { peer in
+                            let alreadyAdded = appState.config.lanSyncPeers.contains(peer.endpointString)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(peer.name)
+                                        .font(.callout)
+                                    Text(peer.endpointString)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(alreadyAdded ? "已添加" : "添加") {
+                                    appState.addLANPeer(peer.endpointString)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(alreadyAdded)
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("手动添加对端，如 192.168.1.20:18080", text: $manualPeerInput)
+                            .textFieldStyle(.roundedBorder)
+                            .monospacedDigit()
+                            .onSubmit { submitManualPeer() }
+
+                        Button("添加") {
+                            submitManualPeer()
+                        }
+                        .disabled(manualPeerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if appState.config.lanSyncPeers.isEmpty {
+                        Text("尚未配置同步对端")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(appState.config.lanSyncPeers, id: \.self) { peer in
+                            HStack {
+                                Image(systemName: "desktopcomputer")
+                                    .foregroundStyle(.secondary)
+                                Text(peer)
+                                    .font(.callout.monospaced())
+                                Spacer()
+                                Button("删除", role: .destructive) {
+                                    appState.removeLANPeer(peer)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                Toggle("每轮测速结束后自动合并同步", isOn: $appState.config.lanAutoSyncAfterRound)
+                    .onChange(of: appState.config.lanAutoSyncAfterRound) { _, _ in
+                        appState.applyConfigChange()
+                    }
+
+                HStack(spacing: 10) {
+                    Button(appState.isSyncingLANPeers ? "同步中…" : "立即同步合并") {
+                        appState.syncLANPeersNow()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(appState.isSyncingLANPeers || appState.config.lanSyncPeers.isEmpty)
+
+                    if appState.isSyncingLANPeers {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    Spacer()
+                }
+
+                if let feedback = appState.lanSyncFeedback {
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(feedback.contains("失败") || feedback.contains("无效") ? .orange : .secondary)
+                }
+            }
         }
         .formStyle(.grouped)
+        .onAppear {
+            appState.startLANPeerDiscovery()
+        }
+        .onDisappear {
+            appState.stopLANPeerDiscovery()
+        }
+    }
+
+    private func submitManualPeer() {
+        if appState.addLANPeer(manualPeerInput) {
+            manualPeerInput = ""
+        }
     }
 
     private func lanEndpointRow(title: String, url: String) -> some View {

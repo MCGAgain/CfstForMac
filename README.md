@@ -15,17 +15,21 @@
 - **Top-N 优选 IP 池管理**
   - 采用 **EMA（指数移动平均）综合评分** 持续维护高质量优选池。
   - 支持节点置顶（Pinning）与过期节点自动复检（Stale Reverify），自动淘汰劣化 IP。
-- **可选局域网只读共享**
+  - 对齐 `cfst` 默认参数（延迟/吞吐/采样配置），并加入防提前复测与防误杀优化，避免优质节点被偶发波动误淘汰。
+- **双机局域网共享与自动合并**
   - 手动开启后可在局域网内提供只读 HTTP 接口，方便路由器或其他终端订阅：
     - `/pool.json` — 完整优选池 JSON 数据
     - `/pool.csv` — 优选池 CSV 表格
     - `/best.txt` — 最优 IP 文本列表
+  - 支持局域网双机/多机共享合并：Bonjour 自动发现对端 + 手动填写对端地址，绕过 TUN 直连拉取对端池，按时间戳幂等合并并在容量溢出时优中选优，每轮测速结束后自动同步。
+- **全量可编辑设置与端口预设**
+  - 所有测速与池管理参数均支持键盘直接输入微调，内置 Cloudflare 常用 HTTPS 端口一键预设（`443 / 2053 / 2083 / 2087 / 2096 / 8443`）。
 - **标准 macOS 窗口生命周期**
   - 关闭主窗口即自动取消所有进行中的测速任务、持久化保存优选池数据并完全退出应用，无静默后台驻留。
 
 ## 下载与运行
 
-1. 前往 [Releases](https://github.com/MCGAgain/CfstForMac/releases) 下载 `CFSpeedPool-v1.0.0-arm64.zip` 并解压得到 `CFSpeedPool.app`。
+1. 前往 [Releases](https://github.com/MCGAgain/CfstForMac/releases) 下载 `CFSpeedPool-v1.1.0-arm64.zip` 并解压得到 `CFSpeedPool.app`。
 2. 将 `CFSpeedPool.app` 拖入 `/Applications`（或任意目录）。
 3. 本应用采用 **Ad-hoc 签名**（未经过 Apple Developer 公证）。首次打开前，如遇到 macOS Gatekeeper 提示“无法验证开发者”或“已损坏”，请在终端执行以下命令移除隔离属性后再打开：
 

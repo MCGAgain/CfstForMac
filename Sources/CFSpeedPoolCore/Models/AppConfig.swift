@@ -11,6 +11,7 @@ public enum SpeedReferenceMode: String, Codable, Sendable, CaseIterable, Hashabl
 }
 
 public struct AppConfig: Codable, Sendable, Equatable {
+    public var configVersion: Int
     public var selectedInterfaceName: String?
     public var expectedCountryCode: String
     public var checkDirectBeforeTest: Bool
@@ -38,24 +39,27 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var coloFilter: [String]
     public var lanShareEnabled: Bool
     public var lanSharePort: UInt16
+    public var lanSyncPeers: [String]
+    public var lanAutoSyncAfterRound: Bool
 
     public init(
+        configVersion: Int = 2,
         selectedInterfaceName: String? = nil,
         expectedCountryCode: String = "CN",
         checkDirectBeforeTest: Bool = true,
         testURL: String = "https://speed.cloudflare.com/__down?bytes=50000000",
         port: Int = 443,
         testMode: ProbeMode = .tcping,
-        concurrency: Int = 150,
+        concurrency: Int = 80,
         pingCount: Int = 4,
         pingTimeoutMs: Int = 1500,
-        maxSamplePerRound: Int = 300,
+        maxSamplePerRound: Int = 500,
         downloadCount: Int = 10,
-        downloadDurationSec: Double = 8.0,
+        downloadDurationSec: Double = 10.0,
         minSpeedMBps: Double = 0.0,
-        maxLatencyMs: Double = 250.0,
+        maxLatencyMs: Double = 1000.0,
         minLatencyMs: Double = 0.0,
-        maxLossRate: Double = 0.0,
+        maxLossRate: Double = 0.25,
         speedWeight: Double = 0.65,
         speedReferenceMode: SpeedReferenceMode = .adaptive,
         manualSpeedReferenceMBps: Double = 20.0,
@@ -66,8 +70,11 @@ public struct AppConfig: Codable, Sendable, Equatable {
         roundCooldownSec: Int = 120,
         coloFilter: [String] = [],
         lanShareEnabled: Bool = false,
-        lanSharePort: UInt16 = 18080
+        lanSharePort: UInt16 = 18080,
+        lanSyncPeers: [String] = [],
+        lanAutoSyncAfterRound: Bool = false
     ) {
+        self.configVersion = configVersion
         self.selectedInterfaceName = selectedInterfaceName
         self.expectedCountryCode = expectedCountryCode
         self.checkDirectBeforeTest = checkDirectBeforeTest
@@ -95,11 +102,16 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.coloFilter = coloFilter
         self.lanShareEnabled = lanShareEnabled
         self.lanSharePort = lanSharePort
+        self.lanSyncPeers = lanSyncPeers
+        self.lanAutoSyncAfterRound = lanAutoSyncAfterRound
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AppConfig()
+        let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .configVersion) ?? 1
+
+        self.configVersion = decodedVersion
         self.selectedInterfaceName = try container.decodeIfPresent(String.self, forKey: .selectedInterfaceName) ?? defaults.selectedInterfaceName
         self.expectedCountryCode = try container.decodeIfPresent(String.self, forKey: .expectedCountryCode) ?? defaults.expectedCountryCode
         self.checkDirectBeforeTest = try container.decodeIfPresent(Bool.self, forKey: .checkDirectBeforeTest) ?? defaults.checkDirectBeforeTest
@@ -127,6 +139,27 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.coloFilter = try container.decodeIfPresent([String].self, forKey: .coloFilter) ?? defaults.coloFilter
         self.lanShareEnabled = try container.decodeIfPresent(Bool.self, forKey: .lanShareEnabled) ?? defaults.lanShareEnabled
         self.lanSharePort = try container.decodeIfPresent(UInt16.self, forKey: .lanSharePort) ?? defaults.lanSharePort
+        self.lanSyncPeers = try container.decodeIfPresent([String].self, forKey: .lanSyncPeers) ?? defaults.lanSyncPeers
+        self.lanAutoSyncAfterRound = try container.decodeIfPresent(Bool.self, forKey: .lanAutoSyncAfterRound) ?? defaults.lanAutoSyncAfterRound
+
+        if decodedVersion < 2 {
+            if self.maxLatencyMs == 250.0 {
+                self.maxLatencyMs = 1000.0
+            }
+            if self.maxLossRate == 0.0 {
+                self.maxLossRate = 0.25
+            }
+            if self.concurrency == 150 {
+                self.concurrency = 80
+            }
+            if self.maxSamplePerRound == 300 {
+                self.maxSamplePerRound = 500
+            }
+            if self.downloadDurationSec == 8.0 {
+                self.downloadDurationSec = 10.0
+            }
+            self.configVersion = 2
+        }
     }
 
     public static var defaultDirectoryURL: URL {

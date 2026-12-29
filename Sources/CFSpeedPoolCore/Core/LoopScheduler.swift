@@ -35,6 +35,7 @@ public actor LoopScheduler {
     private let poolStore: IPPoolStore
     private let engine: SpeedTestEngine
     private let directCheckService: DirectCheckService
+    private let lanSyncService: LANPoolSyncService
     private var sourceManager: IPSourceManager
     private var config: AppConfig
 
@@ -51,12 +52,14 @@ public actor LoopScheduler {
         poolStore: IPPoolStore,
         engine: SpeedTestEngine = SpeedTestEngine(),
         directCheckService: DirectCheckService = DirectCheckService(),
+        lanSyncService: LANPoolSyncService = LANPoolSyncService(),
         sourceManager: IPSourceManager = IPSourceManager(),
         config: AppConfig = AppConfig()
     ) {
         self.poolStore = poolStore
         self.engine = engine
         self.directCheckService = directCheckService
+        self.lanSyncService = lanSyncService
         self.sourceManager = sourceManager
         self.config = config
     }
@@ -183,7 +186,7 @@ public actor LoopScheduler {
         }
 
         snapshot.isReverifyRound = true
-        await runReverifyRound(interface: nwInterface)
+        await runReverifyRound(interface: nwInterface, isManual: true)
         snapshot.isReverifyRound = false
         snapshot.lastRoundCompletedAt = Date()
         updatePhase(.idle)
@@ -281,21 +284,31 @@ public actor LoopScheduler {
             guard !Task.isCancelled, generation == loopGeneration, isRunning else { return }
             snapshot.roundNumber += 1
 
-            let poolCount = await poolStore.count()
-            let shouldReverify = pendingImmediateReverify
-                || (config.reverifyEveryNRounds > 0
-                    && exploreRoundsSinceReverify >= config.reverifyEveryNRounds
-                    && poolCount > 0)
+            let isManualReverify = pendingImmediateReverify
+            let shouldReverify = await shouldTriggerReverify(
+                isManual: isManualReverify,
+                exploreRoundsSinceReverify: exploreRoundsSinceReverify
+            )
 
             if shouldReverify {
                 pendingImmediateReverify = false
                 exploreRoundsSinceReverify = 0
                 snapshot.isReverifyRound = true
-                await runReverifyRound(interface: roundInterface, generation: generation)
+                await runReverifyRound(interface: roundInterface, isManual: isManualReverify, generation: generation)
             } else {
                 snapshot.isReverifyRound = false
                 await runExploreRound(interface: roundInterface, generation: generation)
                 exploreRoundsSinceReverify += 1
+            }
+
+            if Task.isCancelled || !isRunning || generation != loopGeneration { break }
+
+            if config.lanAutoSyncAfterRound && !config.lanSyncPeers.isEmpty {
+                _ = await lanSyncService.syncAll(
+                    peers: config.lanSyncPeers,
+                    poolStore: poolStore,
+                    preferredInterfaceName: config.selectedInterfaceName
+                )
             }
 
             if Task.isCancelled || !isRunning || generation != loopGeneration { break }
@@ -358,10 +371,33 @@ public actor LoopScheduler {
         }
     }
 
-    private func runReverifyRound(interface: NWInterface, generation: UInt64? = nil) async {
+    internal func shouldTriggerReverify(
+        isManual: Bool,
+        exploreRoundsSinceReverify: Int,
+        now: Date = Date()
+    ) async -> Bool {
+        if isManual {
+            return true
+        }
+        guard config.reverifyEveryNRounds > 0,
+              exploreRoundsSinceReverify >= config.reverifyEveryNRounds
+        else {
+            return false
+        }
+        let poolCount = await poolStore.count()
+        guard poolCount > 0 else { return false }
+        let stale = await poolStore.pickStaleEntries(
+            batchSize: config.reverifyBatchSize,
+            now: now,
+            onlyOlderThanStaleHours: true
+        )
+        return !stale.isEmpty
+    }
+
+    private func runReverifyRound(interface: NWInterface, isManual: Bool, generation: UInt64? = nil) async {
         let staleEntries = await poolStore.pickStaleEntries(
             batchSize: config.reverifyBatchSize,
-            onlyOlderThanStaleHours: false
+            onlyOlderThanStaleHours: !isManual
         )
         guard !staleEntries.isEmpty else { return }
 

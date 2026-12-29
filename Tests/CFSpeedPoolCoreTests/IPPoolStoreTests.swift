@@ -40,7 +40,7 @@ struct IPPoolStoreTests {
         try await store.recordReverifyFailure(ip: "104.16.1.1", at: t1.addingTimeInterval(60))
         let afterFail = try #require(await store.entry(for: "104.16.1.1"))
         #expect(afterFail.consecutiveFailures == 1)
-        #expect(afterFail.downloadSpeedMBps == 5.0)
+        #expect(abs(afterFail.downloadSpeedMBps - 7.0) < 0.0001)
 
         try await store.merge([
             DownloadResult(
@@ -56,9 +56,9 @@ struct IPPoolStoreTests {
 
         let updated = try #require(await store.entry(for: "104.16.1.1"))
         // EMA latency = 0.65 * 60 + 0.35 * 100 = 39 + 35 = 74
-        // EMA speed = 0.65 * 20 + 0.35 * 5 = 13 + 1.75 = 14.75
+        // EMA speed = 0.65 * 20 + 0.35 * 7 = 13 + 2.45 = 15.45
         #expect(abs(updated.avgLatencyMs - 74.0) < 0.0001)
-        #expect(abs(updated.downloadSpeedMBps - 14.75) < 0.0001)
+        #expect(abs(updated.downloadSpeedMBps - 15.45) < 0.0001)
         #expect(updated.lastRawLatencyMs == 60.0)
         #expect(updated.lastRawSpeedMBps == 20.0)
         #expect(updated.testCount == 2)
@@ -127,30 +127,42 @@ struct IPPoolStoreTests {
         #expect(Set(entries.map(\.ip)) == ["104.16.0.1", "104.16.0.2"])
     }
 
-    @Test func removesUnpinnedAfterTwoConsecutiveFailuresButKeepsPinned() async throws {
+    @Test func removesUnpinnedAfterThreeConsecutiveFailuresButKeepsPinned() async throws {
         let (dir, file) = makeTempURL()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = IPPoolStore(fileURL: file)
         try await store.merge([
-            DownloadResult(ip: "104.16.1.1", avgLatencyMs: 50, downloadSpeedMBps: 16.0),
-            DownloadResult(ip: "104.16.1.2", avgLatencyMs: 50, downloadSpeedMBps: 16.0)
+            DownloadResult(ip: "104.16.1.1", avgLatencyMs: 50, downloadSpeedMBps: 10.0),
+            DownloadResult(ip: "104.16.1.2", avgLatencyMs: 50, downloadSpeedMBps: 10.0)
         ])
         try await store.setPinned(true, for: "104.16.1.2")
 
-        // 1st failure: both remain, speeds halved to 8.0
+        // 1st failure: both remain, speeds scaled by 0.7 -> 7.0
         try await store.recordReverifyFailure(ip: "104.16.1.1")
         try await store.recordReverifyFailure(ip: "104.16.1.2")
-        #expect(await store.entry(for: "104.16.1.1")?.downloadSpeedMBps == 8.0)
-        #expect(await store.entry(for: "104.16.1.2")?.downloadSpeedMBps == 8.0)
+        let fail1Unpinned = try #require(await store.entry(for: "104.16.1.1"))
+        let fail1Pinned = try #require(await store.entry(for: "104.16.1.2"))
+        #expect(abs(fail1Unpinned.downloadSpeedMBps - 7.0) < 0.0001)
+        #expect(abs(fail1Pinned.downloadSpeedMBps - 7.0) < 0.0001)
 
-        // 2nd failure: unpinned 1.1 removed, pinned 1.2 kept with speed halved to 4.0
+        // 2nd failure: both still remain (eviction threshold is 3), speeds scaled by 0.7 -> 4.9
+        try await store.recordReverifyFailure(ip: "104.16.1.1")
+        try await store.recordReverifyFailure(ip: "104.16.1.2")
+        let fail2Unpinned = try #require(await store.entry(for: "104.16.1.1"))
+        let fail2Pinned = try #require(await store.entry(for: "104.16.1.2"))
+        #expect(fail2Unpinned.consecutiveFailures == 2)
+        #expect(abs(fail2Unpinned.downloadSpeedMBps - 4.9) < 0.0001)
+        #expect(fail2Pinned.consecutiveFailures == 2)
+        #expect(abs(fail2Pinned.downloadSpeedMBps - 4.9) < 0.0001)
+
+        // 3rd failure: unpinned 1.1 removed, pinned 1.2 kept with speed scaled by 0.7 -> 3.43
         try await store.recordReverifyFailure(ip: "104.16.1.1")
         try await store.recordReverifyFailure(ip: "104.16.1.2")
         #expect(await store.entry(for: "104.16.1.1") == nil)
         let pinned = try #require(await store.entry(for: "104.16.1.2"))
-        #expect(pinned.consecutiveFailures == 2)
-        #expect(pinned.downloadSpeedMBps == 4.0)
+        #expect(pinned.consecutiveFailures == 3)
+        #expect(abs(pinned.downloadSpeedMBps - 3.43) < 0.0001)
     }
 
     @Test func picksStaleEntriesOldestFirstAndSupportsStrictStaleHoursFilter() async throws {

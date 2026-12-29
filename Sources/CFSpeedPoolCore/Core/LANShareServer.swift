@@ -14,6 +14,8 @@ public enum LANShareError: Error, Sendable, Equatable, CustomStringConvertible {
 }
 
 public actor LANShareServer {
+    public static let bonjourServiceType = "_cfspeedpool._tcp"
+
     private let poolStore: IPPoolStore
     private var listener: NWListener?
     private var boundPort: UInt16?
@@ -58,6 +60,9 @@ public actor LANShareServer {
         } catch {
             throw LANShareError.listenerFailed("\(error)")
         }
+
+        let serviceName = Host.current().localizedName ?? "CFSpeedPool"
+        newListener.service = NWListener.Service(name: serviceName, type: Self.bonjourServiceType)
 
         let store = self.poolStore
         newListener.newConnectionHandler = { connection in

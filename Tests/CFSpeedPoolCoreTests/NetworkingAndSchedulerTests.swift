@@ -244,6 +244,45 @@ struct LANShareServerTests {
     }
 }
 
+@Suite("LoopScheduler")
+struct LoopSchedulerTests {
+    @Test("Automatic reverify skips fresh entries and only runs when entries exceed staleHours")
+    func automaticReverifyRequiresStaleEntries() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CFSpeedPoolSchedulerTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = AppConfig()
+        config.reverifyEveryNRounds = 3
+        config.staleHours = 2.0
+        config.reverifyBatchSize = 10
+
+        let store = IPPoolStore(fileURL: tempDir.appendingPathComponent("pool.json"), config: config)
+        let scheduler = LoopScheduler(poolStore: store, config: config)
+        let now = Date(timeIntervalSince1970: 1_700_020_000)
+
+        // Empty pool -> automatic reverify should not trigger
+        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 3, now: now) == false)
+
+        // Pool with only fresh entries (5 minutes old) -> automatic reverify skips; manual still triggers
+        try await store.merge([
+            DownloadResult(ip: "104.16.10.1", avgLatencyMs: 120, downloadSpeedMBps: 5.0, testedAt: now.addingTimeInterval(-300)),
+            DownloadResult(ip: "104.16.10.2", avgLatencyMs: 150, downloadSpeedMBps: 4.0, testedAt: now.addingTimeInterval(-600))
+        ], persist: false)
+
+        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 3, now: now) == false)
+        #expect(await scheduler.shouldTriggerReverify(isManual: true, exploreRoundsSinceReverify: 0, now: now) == true)
+
+        // Add a stale entry (3 hours old > 2.0 staleHours) -> automatic reverify triggers when round threshold is met
+        try await store.merge([
+            DownloadResult(ip: "104.16.10.3", avgLatencyMs: 180, downloadSpeedMBps: 3.0, testedAt: now.addingTimeInterval(-3600 * 3))
+        ], persist: false)
+
+        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 2, now: now) == false)
+        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 3, now: now) == true)
+    }
+}
+
 @Suite("Live TUN Bypass Integration Smoke Tests")
 struct LiveIntegrationSmokeTests {
     @Test("DirectCheckService bypasses TUN and returns direct CN exit via physical interface")

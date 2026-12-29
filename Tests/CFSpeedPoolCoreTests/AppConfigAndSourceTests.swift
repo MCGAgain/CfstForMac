@@ -14,11 +14,19 @@ struct AppConfigAndSourceTests {
         // Missing file returns default config
         let defaultLoaded = try AppConfig.load(from: configURL)
         #expect(defaultLoaded == AppConfig())
+        #expect(defaultLoaded.configVersion == 2)
         #expect(defaultLoaded.expectedCountryCode == "CN")
+        #expect(defaultLoaded.concurrency == 80)
+        #expect(defaultLoaded.maxSamplePerRound == 500)
+        #expect(defaultLoaded.downloadDurationSec == 10.0)
+        #expect(defaultLoaded.maxLatencyMs == 1000.0)
+        #expect(defaultLoaded.maxLossRate == 0.25)
         #expect(defaultLoaded.speedWeight == 0.65)
         #expect(defaultLoaded.speedReferenceMode == .adaptive)
         #expect(defaultLoaded.poolCapacity == 100)
         #expect(defaultLoaded.lanSharePort == 18080)
+        #expect(defaultLoaded.lanSyncPeers == [])
+        #expect(defaultLoaded.lanAutoSyncAfterRound == false)
 
         // Mutate and save atomically
         var custom = AppConfig()
@@ -29,6 +37,8 @@ struct AppConfigAndSourceTests {
         custom.manualSpeedReferenceMBps = 35.0
         custom.coloFilter = ["HKG", "NRT"]
         custom.lanShareEnabled = true
+        custom.lanSyncPeers = ["192.168.88.10:18080", "http://192.168.88.11:18080"]
+        custom.lanAutoSyncAfterRound = true
 
         try custom.save(to: configURL)
         let reloaded = try AppConfig.load(from: configURL)
@@ -42,10 +52,72 @@ struct AppConfigAndSourceTests {
     @Test func appConfigDecodesPartialJSONWithDefaults() throws {
         let json = #"{"poolCapacity": 25, "expectedCountryCode": "US"}"#
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+        #expect(decoded.configVersion == 2)
         #expect(decoded.poolCapacity == 25)
         #expect(decoded.expectedCountryCode == "US")
         #expect(decoded.port == 443)
         #expect(decoded.speedWeight == 0.65)
+        #expect(decoded.maxLatencyMs == 1000.0)
+        #expect(decoded.maxLossRate == 0.25)
+        #expect(decoded.lanSyncPeers == [])
+        #expect(decoded.lanAutoSyncAfterRound == false)
+    }
+
+    @Test func appConfigMigratesV1DefaultsToV2AndPreservesCustomValues() throws {
+        // Legacy v1 JSON (no configVersion) with exact v1 defaults -> migrated to v2 defaults
+        let v1DefaultsJSON = """
+        {
+            "concurrency": 150,
+            "maxSamplePerRound": 300,
+            "downloadDurationSec": 8.0,
+            "maxLatencyMs": 250.0,
+            "maxLossRate": 0.0
+        }
+        """
+        let migrated = try JSONDecoder().decode(AppConfig.self, from: Data(v1DefaultsJSON.utf8))
+        #expect(migrated.configVersion == 2)
+        #expect(migrated.concurrency == 80)
+        #expect(migrated.maxSamplePerRound == 500)
+        #expect(migrated.downloadDurationSec == 10.0)
+        #expect(migrated.maxLatencyMs == 1000.0)
+        #expect(migrated.maxLossRate == 0.25)
+
+        // Legacy v1 JSON with custom user values -> preserved untouched, version bumped to 2
+        let v1CustomJSON = """
+        {
+            "concurrency": 100,
+            "maxSamplePerRound": 400,
+            "downloadDurationSec": 6.0,
+            "maxLatencyMs": 180.0,
+            "maxLossRate": 0.1
+        }
+        """
+        let preserved = try JSONDecoder().decode(AppConfig.self, from: Data(v1CustomJSON.utf8))
+        #expect(preserved.configVersion == 2)
+        #expect(preserved.concurrency == 100)
+        #expect(preserved.maxSamplePerRound == 400)
+        #expect(preserved.downloadDurationSec == 6.0)
+        #expect(preserved.maxLatencyMs == 180.0)
+        #expect(preserved.maxLossRate == 0.1)
+
+        // Explicit v2 JSON with values that happen to match old v1 defaults -> NOT migrated
+        let v2ExplicitJSON = """
+        {
+            "configVersion": 2,
+            "concurrency": 150,
+            "maxSamplePerRound": 300,
+            "downloadDurationSec": 8.0,
+            "maxLatencyMs": 250.0,
+            "maxLossRate": 0.0
+        }
+        """
+        let v2Decoded = try JSONDecoder().decode(AppConfig.self, from: Data(v2ExplicitJSON.utf8))
+        #expect(v2Decoded.configVersion == 2)
+        #expect(v2Decoded.concurrency == 150)
+        #expect(v2Decoded.maxSamplePerRound == 300)
+        #expect(v2Decoded.downloadDurationSec == 8.0)
+        #expect(v2Decoded.maxLatencyMs == 250.0)
+        #expect(v2Decoded.maxLossRate == 0.0)
     }
 
     @Test func ipSourceManagerLoadsBundledDefaultsAndMergesCustomAndFile() throws {

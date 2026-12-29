@@ -418,6 +418,104 @@ public struct BoundNetworkClient: Sendable {
         return HTTPTextResponse(header: header, body: bodyString, connectTimeMs: connectMs)
     }
 
+    // MARK: - Plain HTTP GET Text (LAN Peer Sync)
+
+    /// Performs a plain HTTP/1.1 GET (no TLS) bound to `interface` (bypassing System Proxy and TUN).
+    /// For loopback targets (`127.0.0.1`, `::1`, `localhost`), skips `requiredInterface` while still disabling proxies.
+    public func httpGetPlainText(
+        host: String,
+        port: UInt16,
+        path: String,
+        timeoutMs: Int = 5000,
+        interface: NWInterface?,
+        maxBodyBytes: Int = 4_194_304
+    ) async throws -> HTTPTextResponse {
+        try Task.checkCancellation()
+        guard let nwPort = NWEndpoint.Port(rawValue: port), port > 0 else {
+            throw BoundNetworkError.invalidPort(Int(port))
+        }
+
+        let timeoutSec = max(0.5, Double(timeoutMs) / 1000.0)
+        let isLoopback = host == "127.0.0.1" || host == "::1" || host.lowercased() == "localhost"
+        let params: NWParameters
+        if let interface, !isLoopback {
+            params = Self.makeBoundParameters(
+                useTLS: false,
+                sni: nil,
+                interface: interface,
+                timeoutSeconds: max(1, Int(ceil(timeoutSec)))
+            )
+        } else {
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.connectionTimeout = max(1, Int(ceil(timeoutSec)))
+            let p = NWParameters(tls: nil, tcp: tcpOptions)
+            p.preferNoProxies = true
+            p.prohibitedInterfaceTypes = [.other]
+            params = p
+        }
+
+        let connection = NWConnection(
+            to: .hostPort(host: NWEndpoint.Host(host), port: nwPort),
+            using: params
+        )
+        let queue = DispatchQueue(label: "CFSpeedPool.httpGetPlainText.\(UUID().uuidString)")
+        defer { connection.cancel() }
+
+        let overallStart = DispatchTime.now()
+        let connectMs = try await connectAndMeasure(connection: connection, queue: queue, timeoutSeconds: timeoutSec)
+
+        let normalizedPath = path.isEmpty ? "/" : path
+        let hostHeader = port == 80 ? host : "\(host):\(port)"
+        let request = "GET \(normalizedPath) HTTP/1.1\r\nHost: \(hostHeader)\r\nUser-Agent: \(Self.defaultUserAgent)\r\nAccept: application/json, */*\r\nConnection: close\r\n\r\n"
+        try await sendAll(Data(request.utf8), on: connection)
+
+        let headerTimeout = max(0.2, timeoutSec - elapsedSeconds(since: overallStart))
+        let (header, leftover) = try await receiveHeaders(on: connection, queue: queue, timeoutSeconds: headerTimeout)
+
+        var rawBody = Data()
+        var chunkedCounter = ChunkedBodyCounter(maxCaptureBytes: maxBodyBytes)
+
+        if header.isChunked {
+            chunkedCounter.feed(leftover)
+        } else {
+            rawBody.append(leftover.prefix(maxBodyBytes))
+        }
+
+        let deadlineNs = overallStart.uptimeNanoseconds + UInt64(timeoutSec * 1_000_000_000.0)
+        while true {
+            try Task.checkCancellation()
+            if header.isChunked && chunkedCounter.isFinished { break }
+            if let cl = header.contentLength, Int64(rawBody.count) >= cl { break }
+            if rawBody.count >= maxBodyBytes || chunkedCounter.capturedData.count >= maxBodyBytes { break }
+
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs { break }
+            let remaining = Double(deadlineNs - nowNs) / 1_000_000_000.0
+
+            let (chunk, isComplete) = try await receiveChunk(
+                on: connection,
+                queue: queue,
+                timeoutSeconds: remaining,
+                treatErrorAsEOF: true
+            )
+            if let chunk, !chunk.isEmpty {
+                if header.isChunked {
+                    chunkedCounter.feed(chunk)
+                } else {
+                    let take = min(chunk.count, maxBodyBytes - rawBody.count)
+                    if take > 0 {
+                        rawBody.append(chunk.prefix(take))
+                    }
+                }
+            }
+            if isComplete { break }
+        }
+
+        let bodyData = header.isChunked ? chunkedCounter.capturedData : rawBody
+        let bodyString = String(data: bodyData, encoding: .utf8) ?? String(data: bodyData, encoding: .isoLatin1) ?? ""
+        return HTTPTextResponse(header: header, body: bodyString, connectTimeMs: connectMs)
+    }
+
     // MARK: - Stage 2 Serial Download Speed Test
 
     public func downloadSpeedTest(

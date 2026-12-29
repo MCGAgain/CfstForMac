@@ -84,7 +84,20 @@ struct MainWindowView: View {
                 }
             }
 
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if !appState.config.lanSyncPeers.isEmpty {
+                    Button {
+                        appState.syncLANPeersNow()
+                    } label: {
+                        Label(
+                            appState.isSyncingLANPeers ? "同步中…" : "同步合并对端",
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                    .disabled(appState.isSyncingLANPeers)
+                    .help("从已配置的 \(appState.config.lanSyncPeers.count) 个局域网对端拉取并合并优选 IP")
+                }
+
                 Menu {
                     Button("导出全部 CSV…") {
                         appState.exportCSV()

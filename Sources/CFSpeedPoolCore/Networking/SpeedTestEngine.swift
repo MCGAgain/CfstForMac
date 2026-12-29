@@ -133,8 +133,8 @@ public actor SpeedTestEngine {
                     lossRate: probe.lossRate,
                     fallbackColo: probe.colo,
                     durationSec: config.downloadDurationSec,
-                    earlyStopSec: 3.0,
-                    earlyStopMinMBps: 0.05,
+                    earlyStopSec: 4.0,
+                    earlyStopMinMBps: 0.02,
                     maxRedirects: 3,
                     interface: interface
                 )
@@ -189,8 +189,8 @@ public actor SpeedTestEngine {
                 lossRate: probe.lossRate,
                 fallbackColo: probe.colo,
                 durationSec: config.downloadDurationSec,
-                earlyStopSec: 3.0,
-                earlyStopMinMBps: 0.05,
+                earlyStopSec: 4.0,
+                earlyStopMinMBps: 0.02,
                 maxRedirects: 3,
                 interface: interface
             )

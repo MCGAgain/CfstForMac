@@ -31,12 +31,19 @@ final class AppState {
     var activeCIDRCount: Int = 0
 
     var lanShareAddress: String?
+    var discoveredLANPeers: [DiscoveredLANPeer] = []
+    var isDiscoveringLANPeers: Bool = false
+    var isSyncingLANPeers: Bool = false
+    var lanSyncFeedback: String?
+    var lastPeerSyncBatchResult: PeerSyncBatchResult?
     var errorMessage: String?
     var statusToast: String?
 
     private let poolStore: IPPoolStore
     private let scheduler: LoopScheduler
     private let lanShareServer: LANShareServer
+    private let lanSyncService = LANPoolSyncService()
+    private let lanPeerBrowser = LANPeerBrowser()
     private let networkClient = BoundNetworkClient()
     private var sourceManager: IPSourceManager
     private var toastTask: Task<Void, Never>?
@@ -467,6 +474,109 @@ final class AppState {
             if let port = await lanShareServer.listeningPort() {
                 let ip = LANShareServer.localLANIPv4Address(preferredInterfaceName: config.selectedInterfaceName) ?? "127.0.0.1"
                 lanShareAddress = "http://\(ip):\(port)"
+            }
+        }
+    }
+
+    // MARK: - LAN Peer Sync
+
+    func startLANPeerDiscovery() {
+        let localPort: UInt16? = config.lanShareEnabled ? config.lanSharePort : nil
+        lanPeerBrowser.start(localPort: localPort) { [weak self] peers in
+            Task { @MainActor [weak self] in
+                self?.discoveredLANPeers = peers
+            }
+        }
+    }
+
+    func stopLANPeerDiscovery() {
+        lanPeerBrowser.stop()
+    }
+
+    func refreshLANPeers() {
+        guard !isDiscoveringLANPeers else { return }
+        isDiscoveringLANPeers = true
+        let localPort: UInt16? = config.lanShareEnabled ? config.lanSharePort : nil
+        startLANPeerDiscovery()
+
+        Task { [weak self] in
+            let peers = await LANPeerBrowser.discoverOnce(timeoutSeconds: 2.0, localPort: localPort)
+            guard let self else { return }
+            if !peers.isEmpty {
+                self.discoveredLANPeers = peers
+            } else {
+                self.discoveredLANPeers = self.lanPeerBrowser.currentPeers()
+            }
+            self.isDiscoveringLANPeers = false
+        }
+    }
+
+    @discardableResult
+    func addLANPeer(_ raw: String) -> Bool {
+        guard let normalized = LANPoolSyncService.normalizePeerEndpoint(raw) else {
+            lanSyncFeedback = "对端地址格式无效，请输入如 192.168.1.20:18080"
+            return false
+        }
+        let endpoint = "\(normalized.host):\(normalized.port)"
+        if config.lanSyncPeers.contains(endpoint) {
+            lanSyncFeedback = "对端 \(endpoint) 已在同步列表中"
+            return false
+        }
+        config.lanSyncPeers.append(endpoint)
+        applyConfigChange()
+        lanSyncFeedback = "已添加对端 \(endpoint)"
+        showToast("已添加同步对端 \(endpoint)")
+        return true
+    }
+
+    func removeLANPeer(_ peer: String) {
+        config.lanSyncPeers.removeAll { $0 == peer }
+        applyConfigChange()
+        showToast("已移除同步对端 \(peer)")
+    }
+
+    func syncLANPeersNow() {
+        guard !isSyncingLANPeers else { return }
+        let peers = config.lanSyncPeers
+        guard !peers.isEmpty else {
+            lanSyncFeedback = "请先添加至少一个局域网对端"
+            return
+        }
+
+        isSyncingLANPeers = true
+        lanSyncFeedback = "正在从 \(peers.count) 个对端拉取并合并…"
+        let preferredInterface = config.selectedInterfaceName
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isSyncingLANPeers = false }
+
+            let batch = await self.lanSyncService.syncAll(
+                peers: peers,
+                poolStore: self.poolStore,
+                preferredInterfaceName: preferredInterface
+            )
+            self.lastPeerSyncBatchResult = batch
+            await self.reloadEntries()
+
+            let summary = batch.totalSummary
+            if batch.failedCount == 0 {
+                let message = "同步完成（\(batch.succeededCount) 个对端）：新增 \(summary.addedCount) / 更新 \(summary.updatedCount) / 淘汰 \(summary.evictedCount)"
+                self.lanSyncFeedback = message
+                self.showToast(message)
+            } else if batch.succeededCount > 0 {
+                let failedDetails = batch.results
+                    .filter { !$0.success }
+                    .map { "\($0.peer) (\($0.errorMessage ?? "失败"))" }
+                    .joined(separator: "、")
+                let message = "部分完成（\(batch.succeededCount)/\(batch.results.count)）：新增 \(summary.addedCount) / 更新 \(summary.updatedCount) / 淘汰 \(summary.evictedCount)；失败：\(failedDetails)"
+                self.lanSyncFeedback = message
+                self.showToast("已合并 \(batch.succeededCount) 个对端，\(batch.failedCount) 个失败")
+            } else {
+                let firstError = batch.results.first?.errorMessage ?? "无法连接对端"
+                let message = "同步失败：\(firstError)"
+                self.lanSyncFeedback = message
+                self.showToast(message)
             }
         }
     }

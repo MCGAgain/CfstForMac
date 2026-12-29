@@ -1,9 +1,34 @@
 import Foundation
 
+public struct PeerMergeSummary: Sendable, Equatable {
+    public let receivedCount: Int
+    public let addedCount: Int
+    public let updatedCount: Int
+    public let skippedOlderCount: Int
+    public let evictedCount: Int
+    public let finalCount: Int
+
+    public init(
+        receivedCount: Int = 0,
+        addedCount: Int = 0,
+        updatedCount: Int = 0,
+        skippedOlderCount: Int = 0,
+        evictedCount: Int = 0,
+        finalCount: Int = 0
+    ) {
+        self.receivedCount = receivedCount
+        self.addedCount = addedCount
+        self.updatedCount = updatedCount
+        self.skippedOlderCount = skippedOlderCount
+        self.evictedCount = evictedCount
+        self.finalCount = finalCount
+    }
+}
+
 public actor IPPoolStore {
     public static let emaNewWeight: Double = 0.65
     public static let emaOldWeight: Double = 0.35
-    public static let maxConsecutiveFailuresBeforeEviction: Int = 2
+    public static let maxConsecutiveFailuresBeforeEviction: Int = 3
 
     public static var defaultFileURL: URL {
         AppConfig.defaultDirectoryURL.appendingPathComponent("pool.json", isDirectory: false)
@@ -125,9 +150,96 @@ public actor IPPoolStore {
         }
     }
 
+    /// Merges pool entries received from a LAN peer:
+    /// - New IPs are added with `isPinned = false` (never stealing local pin slots).
+    /// - Existing IPs are EMA-fused only when `remote.lastTestedAt > local.lastTestedAt`.
+    /// - Existing IPs with `remote.lastTestedAt <= local.lastTestedAt` are skipped for strict idempotency.
+    /// - Recomputes scores and enforces `poolCapacity` (keeping all local pinned + top unpinned).
+    @discardableResult
+    public func mergeFromPeer(_ remoteEntries: [PoolEntry], persist: Bool = true) throws -> PeerMergeSummary {
+        guard !remoteEntries.isEmpty else {
+            return PeerMergeSummary(
+                receivedCount: 0,
+                addedCount: 0,
+                updatedCount: 0,
+                skippedOlderCount: 0,
+                evictedCount: 0,
+                finalCount: entries.count
+            )
+        }
+
+        var byIP = Dictionary(uniqueKeysWithValues: entries.map { ($0.ip, $0) })
+        var addedCount = 0
+        var updatedCount = 0
+        var skippedOlderCount = 0
+
+        for remote in remoteEntries {
+            if var local = byIP[remote.ip] {
+                if remote.lastTestedAt > local.lastTestedAt {
+                    local.avgLatencyMs = Self.emaNewWeight * remote.avgLatencyMs + Self.emaOldWeight * local.avgLatencyMs
+                    local.downloadSpeedMBps = Self.emaNewWeight * remote.downloadSpeedMBps + Self.emaOldWeight * local.downloadSpeedMBps
+                    local.lossRate = remote.lossRate
+                    local.lastRawLatencyMs = remote.lastRawLatencyMs
+                    local.lastRawSpeedMBps = remote.lastRawSpeedMBps
+                    local.lastTestedAt = remote.lastTestedAt
+                    local.testCount = max(local.testCount, remote.testCount) + 1
+                    local.consecutiveFailures = 0
+                    if !remote.colo.isEmpty && remote.colo != "N/A" {
+                        local.colo = remote.colo
+                    }
+                    if remote.port > 0 {
+                        local.port = remote.port
+                    }
+                    byIP[remote.ip] = local
+                    updatedCount += 1
+                } else {
+                    skippedOlderCount += 1
+                }
+            } else {
+                let colo = remote.colo.isEmpty ? "N/A" : remote.colo
+                let newEntry = PoolEntry(
+                    ip: remote.ip,
+                    port: remote.port,
+                    colo: colo,
+                    avgLatencyMs: remote.avgLatencyMs,
+                    downloadSpeedMBps: remote.downloadSpeedMBps,
+                    lossRate: remote.lossRate,
+                    lastRawLatencyMs: remote.lastRawLatencyMs,
+                    lastRawSpeedMBps: remote.lastRawSpeedMBps,
+                    score: 0.0,
+                    testCount: remote.testCount,
+                    consecutiveFailures: 0,
+                    firstSeenAt: remote.firstSeenAt,
+                    lastTestedAt: remote.lastTestedAt,
+                    isPinned: false
+                )
+                byIP[remote.ip] = newEntry
+                addedCount += 1
+            }
+        }
+
+        entries = Array(byIP.values)
+        let preEvictionCount = entries.count
+        recomputeSortAndEnforceCapacity()
+        let evictedCount = max(0, preEvictionCount - entries.count)
+
+        if persist && (addedCount > 0 || updatedCount > 0 || evictedCount > 0) {
+            try save()
+        }
+
+        return PeerMergeSummary(
+            receivedCount: remoteEntries.count,
+            addedCount: addedCount,
+            updatedCount: updatedCount,
+            skippedOlderCount: skippedOlderCount,
+            evictedCount: evictedCount,
+            finalCount: entries.count
+        )
+    }
+
     /// Records a reverify failure for an IP:
-    /// increments `consecutiveFailures`, halves `downloadSpeedMBps`,
-    /// removes the entry if `consecutiveFailures >= 2` and `!isPinned`, then rescores and persists.
+    /// increments `consecutiveFailures`, scales `downloadSpeedMBps` by 0.7,
+    /// removes the entry if `consecutiveFailures >= 3` and `!isPinned`, then rescores and persists.
     public func recordReverifyFailure(
         ip: String,
         at date: Date = Date(),
@@ -136,7 +248,7 @@ public actor IPPoolStore {
         guard let index = entries.firstIndex(where: { $0.ip == ip }) else { return }
 
         entries[index].consecutiveFailures += 1
-        entries[index].downloadSpeedMBps *= 0.5
+        entries[index].downloadSpeedMBps *= 0.7
         entries[index].lastRawSpeedMBps = 0.0
         entries[index].lastTestedAt = date
 
