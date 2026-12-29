@@ -15,11 +15,24 @@ public enum ColoFilterMode: String, Codable, Sendable, CaseIterable, Hashable {
     case byRegion
 }
 
+public enum BenchmarkMode: String, Codable, Sendable, CaseIterable, Hashable {
+    case directHTTP
+    case vlessProxy
+}
+
 public struct AppConfig: Codable, Sendable, Equatable {
     public var configVersion: Int
     public var selectedInterfaceName: String?
     public var expectedCountryCode: String
     public var checkDirectBeforeTest: Bool
+    public var benchmarkMode: BenchmarkMode
+    public var vlessShareURI: String
+    public var xrayBinaryPath: String
+    public var proxyDelayURL: String
+    public var proxyDownloadURL: String
+    public var proxyDownloadDurationSec: Double
+    public var proxyDownloadMaxMB: Double
+    public var maxAutoRounds: Int
     public var testURL: String
     public var port: Int
     public var testMode: ProbeMode
@@ -51,10 +64,18 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var lanAutoSyncAfterRound: Bool
 
     public init(
-        configVersion: Int = 3,
+        configVersion: Int = 4,
         selectedInterfaceName: String? = nil,
         expectedCountryCode: String = "CN",
         checkDirectBeforeTest: Bool = true,
+        benchmarkMode: BenchmarkMode = .directHTTP,
+        vlessShareURI: String = "",
+        xrayBinaryPath: String = "",
+        proxyDelayURL: String = "https://www.google.com/generate_204",
+        proxyDownloadURL: String = "https://cachefly.cachefly.net/50mb.test",
+        proxyDownloadDurationSec: Double = 5.0,
+        proxyDownloadMaxMB: Double = 15.0,
+        maxAutoRounds: Int = 0,
         testURL: String = "https://speed.cloudflare.com/__down?bytes=50000000",
         port: Int = 443,
         testMode: ProbeMode = .tcping,
@@ -89,6 +110,14 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.selectedInterfaceName = selectedInterfaceName
         self.expectedCountryCode = expectedCountryCode
         self.checkDirectBeforeTest = checkDirectBeforeTest
+        self.benchmarkMode = benchmarkMode
+        self.vlessShareURI = vlessShareURI
+        self.xrayBinaryPath = xrayBinaryPath
+        self.proxyDelayURL = proxyDelayURL
+        self.proxyDownloadURL = proxyDownloadURL
+        self.proxyDownloadDurationSec = proxyDownloadDurationSec
+        self.proxyDownloadMaxMB = proxyDownloadMaxMB
+        self.maxAutoRounds = maxAutoRounds
         self.testURL = testURL
         self.port = port
         self.testMode = testMode
@@ -129,6 +158,14 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.selectedInterfaceName = try container.decodeIfPresent(String.self, forKey: .selectedInterfaceName) ?? defaults.selectedInterfaceName
         self.expectedCountryCode = try container.decodeIfPresent(String.self, forKey: .expectedCountryCode) ?? defaults.expectedCountryCode
         self.checkDirectBeforeTest = try container.decodeIfPresent(Bool.self, forKey: .checkDirectBeforeTest) ?? defaults.checkDirectBeforeTest
+        self.benchmarkMode = try container.decodeIfPresent(BenchmarkMode.self, forKey: .benchmarkMode) ?? defaults.benchmarkMode
+        self.vlessShareURI = try container.decodeIfPresent(String.self, forKey: .vlessShareURI) ?? defaults.vlessShareURI
+        self.xrayBinaryPath = try container.decodeIfPresent(String.self, forKey: .xrayBinaryPath) ?? defaults.xrayBinaryPath
+        self.proxyDelayURL = try container.decodeIfPresent(String.self, forKey: .proxyDelayURL) ?? defaults.proxyDelayURL
+        self.proxyDownloadURL = try container.decodeIfPresent(String.self, forKey: .proxyDownloadURL) ?? defaults.proxyDownloadURL
+        self.proxyDownloadDurationSec = try container.decodeIfPresent(Double.self, forKey: .proxyDownloadDurationSec) ?? defaults.proxyDownloadDurationSec
+        self.proxyDownloadMaxMB = try container.decodeIfPresent(Double.self, forKey: .proxyDownloadMaxMB) ?? defaults.proxyDownloadMaxMB
+        self.maxAutoRounds = try container.decodeIfPresent(Int.self, forKey: .maxAutoRounds) ?? defaults.maxAutoRounds
         self.testURL = try container.decodeIfPresent(String.self, forKey: .testURL) ?? defaults.testURL
         self.port = try container.decodeIfPresent(Int.self, forKey: .port) ?? defaults.port
         self.testMode = try container.decodeIfPresent(ProbeMode.self, forKey: .testMode) ?? defaults.testMode
@@ -192,6 +229,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
                 self.selectedSubregions = ["us-west"]
             }
             self.configVersion = 3
+        }
+
+        if decodedVersion < 4 {
+            self.configVersion = 4
         }
     }
 

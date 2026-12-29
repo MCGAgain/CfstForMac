@@ -3,9 +3,14 @@ import Network
 
 public actor SpeedTestEngine {
     private let client: BoundNetworkClient
+    private let xrayTester: XrayProxyTester
 
-    public init(client: BoundNetworkClient = BoundNetworkClient()) {
+    public init(
+        client: BoundNetworkClient = BoundNetworkClient(),
+        xrayTester: XrayProxyTester = XrayProxyTester()
+    ) {
         self.client = client
+        self.xrayTester = xrayTester
     }
 
     // MARK: - Stage 1: Concurrent Latency & Packet Loss Probing
@@ -115,7 +120,35 @@ public actor SpeedTestEngine {
         onRateLimited: (@Sendable (Int) -> Void)? = nil,
         onProgress: (@Sendable (String, Int, Int) -> Void)? = nil
     ) async -> [DownloadResult] {
-        guard !candidates.isEmpty, let testURL = URL(string: config.testURL) else {
+        guard !candidates.isEmpty else { return [] }
+
+        switch config.benchmarkMode {
+        case .directHTTP:
+            return await runStage2DirectDownloads(
+                candidates: candidates,
+                config: config,
+                interface: interface,
+                onRateLimited: onRateLimited,
+                onProgress: onProgress
+            )
+        case .vlessProxy:
+            return await runStage2VLESSProxyDownloads(
+                candidates: candidates,
+                config: config,
+                interface: interface,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    private func runStage2DirectDownloads(
+        candidates: [ProbeResult],
+        config: AppConfig,
+        interface: NWInterface,
+        onRateLimited: (@Sendable (Int) -> Void)? = nil,
+        onProgress: (@Sendable (String, Int, Int) -> Void)? = nil
+    ) async -> [DownloadResult] {
+        guard let testURL = URL(string: config.testURL) else {
             return []
         }
 
@@ -176,6 +209,72 @@ public actor SpeedTestEngine {
         return results
     }
 
+    private func runStage2VLESSProxyDownloads(
+        candidates: [ProbeResult],
+        config: AppConfig,
+        interface: NWInterface,
+        onProgress: (@Sendable (String, Int, Int) -> Void)? = nil
+    ) async -> [DownloadResult] {
+        guard let vlessConfig = try? VLESSConfig.parse(config.vlessShareURI),
+              let binaryInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath),
+              let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let downloadURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        else {
+            return []
+        }
+
+        let allowedColos = config.effectiveAllowedColos
+        var results: [DownloadResult] = []
+        results.reserveCapacity(candidates.count)
+
+        let total = candidates.count
+        for (index, probe) in candidates.enumerated() {
+            if Task.isCancelled { break }
+            onProgress?(probe.ip, index + 1, total)
+
+            do {
+                let proxyResult = try await xrayTester.benchmarkCandidateIP(
+                    ip: probe.ip,
+                    port: probe.port,
+                    vlessConfig: vlessConfig,
+                    xrayBinaryPath: binaryInfo.path,
+                    delayURL: delayURL,
+                    downloadURL: downloadURL,
+                    maxDownloadDurationSec: config.proxyDownloadDurationSec,
+                    maxDownloadMB: config.proxyDownloadMaxMB,
+                    delayTimeoutSec: max(5.0, Double(config.pingTimeoutMs) * 3.0 / 1000.0),
+                    interface: interface
+                )
+
+                guard proxyResult.bytesReceived > 0 else { continue }
+                guard proxyResult.downloadSpeedMBps >= config.minSpeedMBps else { continue }
+                let colo = probe.colo?.uppercased() ?? "N/A"
+                if !allowedColos.isEmpty && colo != "N/A" {
+                    guard allowedColos.contains(colo) else { continue }
+                }
+
+                results.append(
+                    DownloadResult(
+                        ip: probe.ip,
+                        port: probe.port,
+                        avgLatencyMs: proxyResult.realDelayMs,
+                        lossRate: probe.lossRate,
+                        downloadSpeedMBps: proxyResult.downloadSpeedMBps,
+                        colo: colo,
+                        bytesReceived: proxyResult.bytesReceived,
+                        elapsedSeconds: proxyResult.elapsedSeconds,
+                        testedAt: Date()
+                    )
+                )
+            } catch {
+                // Skip failed IP and continue serial proxy test queue
+                continue
+            }
+        }
+
+        return results
+    }
+
     // MARK: - Single-IP Reverify Helper
 
     public func reverifySingle(
@@ -184,9 +283,8 @@ public actor SpeedTestEngine {
         config: AppConfig,
         interface: NWInterface
     ) async -> DownloadResult? {
-        guard let testURL = URL(string: config.testURL) else { return nil }
-
         let allowedColos = config.effectiveAllowedColos
+        let testURL = URL(string: config.testURL)
 
         let probe = await Self.probeSingleIP(
             ip: ip,
@@ -209,27 +307,70 @@ public actor SpeedTestEngine {
             }
         }
 
-        do {
-            let download = try await client.downloadSpeedTest(
-                ip: ip,
-                port: port,
-                url: testURL,
-                avgLatencyMs: probe.avgLatencyMs,
-                lossRate: probe.lossRate,
-                fallbackColo: probe.colo,
-                durationSec: config.downloadDurationSec,
-                earlyStopSec: 4.0,
-                earlyStopMinMBps: 0.02,
-                maxRedirects: 3,
-                interface: interface
-            )
-            guard download.bytesReceived > 0 else { return nil }
-            if !allowedColos.isEmpty {
-                guard allowedColos.contains(download.colo.uppercased()) else { return nil }
+        switch config.benchmarkMode {
+        case .directHTTP:
+            guard let testURL else { return nil }
+            do {
+                let download = try await client.downloadSpeedTest(
+                    ip: ip,
+                    port: port,
+                    url: testURL,
+                    avgLatencyMs: probe.avgLatencyMs,
+                    lossRate: probe.lossRate,
+                    fallbackColo: probe.colo,
+                    durationSec: config.downloadDurationSec,
+                    earlyStopSec: 4.0,
+                    earlyStopMinMBps: 0.02,
+                    maxRedirects: 3,
+                    interface: interface
+                )
+                guard download.bytesReceived > 0 else { return nil }
+                if !allowedColos.isEmpty {
+                    guard allowedColos.contains(download.colo.uppercased()) else { return nil }
+                }
+                return download
+            } catch {
+                return nil
             }
-            return download
-        } catch {
-            return nil
+
+        case .vlessProxy:
+            guard let vlessConfig = try? VLESSConfig.parse(config.vlessShareURI),
+                  let binaryInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath),
+                  let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let downloadURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines))
+            else {
+                return nil
+            }
+
+            do {
+                let proxyResult = try await xrayTester.benchmarkCandidateIP(
+                    ip: ip,
+                    port: port,
+                    vlessConfig: vlessConfig,
+                    xrayBinaryPath: binaryInfo.path,
+                    delayURL: delayURL,
+                    downloadURL: downloadURL,
+                    maxDownloadDurationSec: config.proxyDownloadDurationSec,
+                    maxDownloadMB: config.proxyDownloadMaxMB,
+                    delayTimeoutSec: max(5.0, Double(config.pingTimeoutMs) * 3.0 / 1000.0),
+                    interface: interface
+                )
+                guard proxyResult.bytesReceived > 0 else { return nil }
+                let colo = probe.colo?.uppercased() ?? "N/A"
+                return DownloadResult(
+                    ip: ip,
+                    port: port,
+                    avgLatencyMs: proxyResult.realDelayMs,
+                    lossRate: probe.lossRate,
+                    downloadSpeedMBps: proxyResult.downloadSpeedMBps,
+                    colo: colo,
+                    bytesReceived: proxyResult.bytesReceived,
+                    elapsedSeconds: proxyResult.elapsedSeconds,
+                    testedAt: Date()
+                )
+            } catch {
+                return nil
+            }
         }
     }
 

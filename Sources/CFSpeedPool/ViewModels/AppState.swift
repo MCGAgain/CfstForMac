@@ -22,6 +22,9 @@ final class AppState {
     var isReverifyingManual: Bool = false
     var isTestingURL: Bool = false
     var testURLFeedback: String?
+    var isTestingVLESSProxy: Bool = false
+    var vlessTestFeedback: String?
+    var detectedXrayInfo: XrayBinaryInfo?
     var isRefreshingOfficialIPs: Bool = false
     var officialIPRefreshFeedback: String?
 
@@ -45,6 +48,7 @@ final class AppState {
     private let lanSyncService = LANPoolSyncService()
     private let lanPeerBrowser = LANPeerBrowser()
     private let networkClient = BoundNetworkClient()
+    private let xrayTester = XrayProxyTester()
     private var sourceManager: IPSourceManager
     private var toastTask: Task<Void, Never>?
 
@@ -192,6 +196,7 @@ final class AppState {
         }
 
         refreshInterfaces()
+        refreshXrayBinaryStatus()
 
         await scheduler.setProgressHandler { [weak self] snapshot in
             Task { @MainActor [weak self] in
@@ -215,6 +220,7 @@ final class AppState {
             Task { [weak self] in
                 guard let self else { return }
                 self.isLoopRunning = await self.scheduler.isLoopRunning()
+                self.isReverifyingManual = await self.scheduler.isManualReverifyActive()
                 await self.reloadEntries()
             }
         case .downloading, .reverifying, .coolingDown:
@@ -248,31 +254,48 @@ final class AppState {
     func toggleStartPause() {
         Task {
             let running = await scheduler.isLoopRunning()
-            if running {
+            let manualActive = await scheduler.isManualReverifyActive()
+            if running || manualActive {
                 await scheduler.pause()
                 isLoopRunning = false
-                showToast("已暂停循环测速")
+                isReverifyingManual = false
+                showToast(manualActive ? "已停止全池复测" : "已暂停循环测速")
             } else {
                 errorMessage = nil
+                if let prereqErr = LoopScheduler.validatePrerequisites(for: config) {
+                    errorMessage = prereqErr
+                    return
+                }
                 await scheduler.start()
-                isLoopRunning = true
+                isLoopRunning = await scheduler.isLoopRunning()
             }
         }
     }
 
     func triggerReverifyNow() {
         guard !isReverifyingManual else { return }
+        guard !entries.isEmpty else { return }
+        if let prereqErr = LoopScheduler.validatePrerequisites(for: config) {
+            errorMessage = prereqErr
+            return
+        }
+
+        let totalIPs = entries.count
+        let batchSize = max(1, config.reverifyBatchSize)
         Task {
             let running = await scheduler.isLoopRunning()
             if running {
                 await scheduler.triggerReverifyNow()
-                showToast("已预约下一阶段立即复测池内旧 IP")
+                showToast("已预约全池分批复测（共 \(totalIPs) 个 IP，每批 \(batchSize) 个）")
             } else {
                 isReverifyingManual = true
+                showToast("开始全池分批复测（共 \(totalIPs) 个 IP，每批 \(batchSize) 个）")
                 await scheduler.triggerReverifyNow()
                 await reloadEntries()
-                isReverifyingManual = false
-                showToast("池内复测已完成")
+                isReverifyingManual = await scheduler.isManualReverifyActive()
+                if !isReverifyingManual {
+                    showToast("全池复测已结束")
+                }
             }
         }
     }
@@ -493,6 +516,98 @@ final class AppState {
             await scheduler.updateSourceManager(updated)
             officialIPRefreshFeedback = "已刷新 \(validated.valid.count) 个官方 IPv4 CIDR"
             showToast("已在线刷新 \(validated.valid.count) 个官方 CIDR")
+        }
+    }
+
+    // MARK: - VLESS Proxy Mode Helpers
+
+    var parsedVLESSConfig: Result<VLESSConfig, VLESSParseError> {
+        do {
+            return .success(try VLESSConfig.parse(config.vlessShareURI))
+        } catch let err as VLESSParseError {
+            return .failure(err)
+        } catch {
+            return .failure(.malformedURI)
+        }
+    }
+
+    func refreshXrayBinaryStatus() {
+        detectedXrayInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath)
+    }
+
+    func selectXrayBinary(url: URL) {
+        let didStartAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        config.xrayBinaryPath = url.path
+        applyConfigChange()
+        refreshXrayBinaryStatus()
+        if let info = detectedXrayInfo {
+            showToast("已选择 Xray：\(info.version ?? url.lastPathComponent)")
+        } else {
+            errorMessage = "所选文件不可执行，请选择有效的 xray 二进制文件"
+        }
+    }
+
+    func testVLESSProxyConfiguration() {
+        guard !isTestingVLESSProxy else { return }
+        if let prereqErr = LoopScheduler.validatePrerequisites(for: config) {
+            vlessTestFeedback = prereqErr
+            return
+        }
+
+        guard let vless = try? VLESSConfig.parse(config.vlessShareURI),
+              let binaryInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath),
+              let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let downloadURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        else {
+            vlessTestFeedback = "VLESS 代理配置不完整，请检查链接、Xray 路径及测速 URL"
+            return
+        }
+
+        isTestingVLESSProxy = true
+        let sampleIP = entries.first?.ip ?? DirectCheckService.defaultTraceIP
+        let samplePort = config.port
+        vlessTestFeedback = "正在通过物理网卡直连 \(sampleIP):\(samplePort) 启动 Xray 实测…"
+
+        let preferredInterface = config.selectedInterfaceName
+        let maxSec = min(max(2.0, config.proxyDownloadDurationSec), 5.0)
+        let maxMB = min(max(1.0, config.proxyDownloadMaxMB), 15.0)
+        let tester = self.xrayTester
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isTestingVLESSProxy = false }
+
+            guard let resolved = await InterfaceDetector.resolveNWInterface(preferredName: preferredInterface) else {
+                self.vlessTestFeedback = "未检测到可用的物理网卡"
+                return
+            }
+
+            do {
+                let res = try await tester.benchmarkCandidateIP(
+                    ip: sampleIP,
+                    port: samplePort,
+                    vlessConfig: vless,
+                    xrayBinaryPath: binaryInfo.path,
+                    delayURL: delayURL,
+                    downloadURL: downloadURL,
+                    maxDownloadDurationSec: maxSec,
+                    maxDownloadMB: maxMB,
+                    delayTimeoutSec: 8.0,
+                    interface: resolved.interface
+                )
+                let delayStr = String(format: "%.0f", res.realDelayMs)
+                let speedStr = String(format: "%.2f", res.downloadSpeedMBps)
+                let mbStr = String(format: "%.1f", Double(res.bytesReceived) / 1_048_576.0)
+                let ver = binaryInfo.version ?? "Xray"
+                self.vlessTestFeedback = "可用（\(resolved.info.name) → \(sampleIP):\(samplePort) · 真连接 \(delayStr) ms · \(speedStr) MB/s · 消耗 \(mbStr) MB · \(ver)）"
+            } catch {
+                self.vlessTestFeedback = "实测失败：\(error)"
+            }
         }
     }
 

@@ -215,6 +215,8 @@ private struct EditableDoubleField: View {
 
 private struct NetworkSettingsTab: View {
     @Bindable var appState: AppState
+    @State private var revealVLESSURI = false
+    @State private var isSelectingXrayBinary = false
 
     var body: some View {
         Form {
@@ -252,28 +254,210 @@ private struct NetworkSettingsTab: View {
                     }
             }
 
-            Section("测速地址与参数") {
-                HStack {
-                    TextField("测速 URL", text: $appState.config.testURL)
-                        .onChange(of: appState.config.testURL) { _, _ in
-                            appState.applyConfigChange()
-                        }
-
-                    Button(appState.isTestingURL ? "测试中…" : "一键测试") {
-                        appState.testConfiguredURL()
+            Section("阶段二测速模式") {
+                Picker("测速方式", selection: $appState.config.benchmarkMode) {
+                    Text("直连 HTTP 测速").tag(BenchmarkMode.directHTTP)
+                    Text("VLESS 代理实测（对齐 v2rayN）").tag(BenchmarkMode.vlessProxy)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: appState.config.benchmarkMode) { _, newMode in
+                    if newMode == .vlessProxy {
+                        appState.refreshXrayBinaryStatus()
                     }
-                    .disabled(appState.isTestingURL)
+                    appState.applyConfigChange()
                 }
 
-                if let feedback = appState.testURLFeedback {
-                    Text(feedback)
+                if appState.config.benchmarkMode == .vlessProxy {
+                    Text("阶段一仍零回源直连筛选地区机房；阶段二通过本地物理网卡中继 + 临时 Xray 实测真连接延迟与真实代理下载速度，100% 绕过 v2rayN TUN。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("直接向 Cloudflare 边缘节点发起 HTTPS 下载测速，不经过自建 VPS；适合先海选节点或配合自建测速 URL 使用。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
 
-                Text("提示：默认使用 Cloudflare 官方测速源；若遇限流，可替换为自建 Cloudflare Workers / Pages 测速地址。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if appState.config.benchmarkMode == .vlessProxy {
+                Section("VLESS 节点与 Xray 内核") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Group {
+                                if revealVLESSURI {
+                                    TextField("vless://uuid@domain:443?type=ws&security=tls&...", text: $appState.config.vlessShareURI)
+                                } else {
+                                    SecureField("粘贴 vless:// 节点分享链接", text: $appState.config.vlessShareURI)
+                                }
+                            }
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: appState.config.vlessShareURI) { _, _ in
+                                appState.applyConfigChange()
+                            }
+
+                            Button {
+                                revealVLESSURI.toggle()
+                            } label: {
+                                Image(systemName: revealVLESSURI ? "eye.slash" : "eye")
+                            }
+                            .help(revealVLESSURI ? "隐藏节点链接" : "显示节点链接")
+                        }
+
+                        switch appState.parsedVLESSConfig {
+                        case .success(let parsed):
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                    .font(.caption)
+                                Text(parsed.sanitizedSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                Spacer()
+                                if parsed.port != appState.config.port {
+                                    Button("同步端口 \(parsed.port)") {
+                                        appState.config.port = parsed.port
+                                        appState.applyConfigChange()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                        case .failure(let err):
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .font(.caption)
+                                Text(err.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            TextField("Xray 路径（留空自动查找 v2rayN / Homebrew）", text: $appState.config.xrayBinaryPath)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: appState.config.xrayBinaryPath) { _, _ in
+                                    appState.applyConfigChange()
+                                    appState.refreshXrayBinaryStatus()
+                                }
+
+                            Button("选择…") {
+                                isSelectingXrayBinary = true
+                            }
+
+                            Button {
+                                appState.refreshXrayBinaryStatus()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .help("重新检测本地 Xray 内核")
+                        }
+
+                        if let info = appState.detectedXrayInfo {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                    .font(.caption)
+                                Text("\(info.isAutoDetected ? "自动检测到" : "已指定") \(info.version ?? "Xray") · \(info.path)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        } else {
+                            HStack(spacing: 6) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.red)
+                                    .font(.caption)
+                                Text("未找到 Xray 可执行文件，请安装 v2rayN / Homebrew xray 或手动选择")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+
+                    TextField("真连接延迟 URL", text: $appState.config.proxyDelayURL)
+                        .onChange(of: appState.config.proxyDelayURL) { _, _ in
+                            appState.applyConfigChange()
+                        }
+
+                    HStack {
+                        TextField("代理下载测速 URL", text: $appState.config.proxyDownloadURL)
+                            .onChange(of: appState.config.proxyDownloadURL) { _, _ in
+                                appState.applyConfigChange()
+                            }
+
+                        Button(appState.isTestingVLESSProxy ? "实测中…" : "一键测试代理") {
+                            appState.testVLESSProxyConfiguration()
+                        }
+                        .disabled(appState.isTestingVLESSProxy)
+                    }
+
+                    if let feedback = appState.vlessTestFeedback {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("低流量防护（保护 VPS / CF 额度）") {
+                    EditableDoubleField(
+                        title: "单 IP 最长下载",
+                        value: $appState.config.proxyDownloadDurationSec,
+                        range: 1...30,
+                        step: 1,
+                        unit: "秒",
+                        fractionDigits: 0
+                    )
+                    .onChange(of: appState.config.proxyDownloadDurationSec) { _, _ in
+                        appState.applyConfigChange()
+                    }
+
+                    EditableDoubleField(
+                        title: "单 IP 流量上限",
+                        value: $appState.config.proxyDownloadMaxMB,
+                        range: 1...200,
+                        step: 5,
+                        unit: "MB",
+                        fractionDigits: 0
+                    )
+                    .onChange(of: appState.config.proxyDownloadMaxMB) { _, _ in
+                        appState.applyConfigChange()
+                    }
+
+                    Text("时间或流量上限先触发即立刻停止（默认 5 秒 / 15 MB），避免测速消耗过多 VPS 流量。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("测速地址与参数") {
+                if appState.config.benchmarkMode == .directHTTP {
+                    HStack {
+                        TextField("测速 URL", text: $appState.config.testURL)
+                            .onChange(of: appState.config.testURL) { _, _ in
+                                appState.applyConfigChange()
+                            }
+
+                        Button(appState.isTestingURL ? "测试中…" : "一键测试") {
+                            appState.testConfiguredURL()
+                        }
+                        .disabled(appState.isTestingURL)
+                    }
+
+                    if let feedback = appState.testURLFeedback {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text("提示：默认使用 Cloudflare 官方测速源；若遇限流，可替换为自建 Cloudflare Workers / Pages 测速地址。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 Picker("阶段一探测模式", selection: $appState.config.testMode) {
                     Text("TCPing（快速推荐）").tag(ProbeMode.tcping)
@@ -365,16 +549,18 @@ private struct NetworkSettingsTab: View {
                     appState.applyConfigChange()
                 }
 
-                EditableDoubleField(
-                    title: "单 IP 下载时长",
-                    value: $appState.config.downloadDurationSec,
-                    range: 1...60,
-                    step: 1,
-                    unit: "秒",
-                    fractionDigits: 0
-                )
-                .onChange(of: appState.config.downloadDurationSec) { _, _ in
-                    appState.applyConfigChange()
+                if appState.config.benchmarkMode == .directHTTP {
+                    EditableDoubleField(
+                        title: "单 IP 下载时长",
+                        value: $appState.config.downloadDurationSec,
+                        range: 1...60,
+                        step: 1,
+                        unit: "秒",
+                        fractionDigits: 0
+                    )
+                    .onChange(of: appState.config.downloadDurationSec) { _, _ in
+                        appState.applyConfigChange()
+                    }
                 }
 
                 EditableNumberField(
@@ -387,9 +573,49 @@ private struct NetworkSettingsTab: View {
                 .onChange(of: appState.config.roundCooldownSec) { _, _ in
                     appState.applyConfigChange()
                 }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    EditableNumberField(
+                        title: "自动暂停轮数",
+                        value: $appState.config.maxAutoRounds,
+                        range: 0...500,
+                        step: 1,
+                        unit: "轮",
+                        zeroLabel: "不限"
+                    )
+                    .onChange(of: appState.config.maxAutoRounds) { _, _ in
+                        appState.applyConfigChange()
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("快捷设置")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        ForEach([(0, "不限"), (3, "3 轮"), (5, "5 轮"), (10, "10 轮")], id: \.0) { preset in
+                            Button(preset.1) {
+                                appState.config.maxAutoRounds = preset.0
+                                appState.applyConfigChange()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(appState.config.maxAutoRounds == preset.0 ? .accentColor : nil)
+                            .font(.caption.monospacedDigit())
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
+        .fileImporter(
+            isPresented: $isSelectingXrayBinary,
+            allowedContentTypes: [.unixExecutable, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            if case let .success(urls) = result, let url = urls.first {
+                appState.selectXrayBinary(url: url)
+            }
+        }
     }
 }
 
@@ -529,7 +755,7 @@ private struct PoolScoringSettingsTab: View {
                 }
 
                 EditableNumberField(
-                    title: "单次复测数量",
+                    title: "每批复测数量",
                     value: $appState.config.reverifyBatchSize,
                     range: 1...100,
                     step: 1,
@@ -538,6 +764,10 @@ private struct PoolScoringSettingsTab: View {
                 .onChange(of: appState.config.reverifyBatchSize) { _, _ in
                     appState.applyConfigChange()
                 }
+
+                Text("点击「立即复测」或触发过期复测时，将按每批数量分批执行、批间按「轮次冷却时间」间隔，直至全部目标 IP 复测完成。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("数据管理") {

@@ -28,28 +28,37 @@ public enum LoopPhase: Sendable, Equatable {
 
 public struct TestProgressSnapshot: Sendable, Equatable {
     public var roundNumber: Int
+    public var sessionRoundsCompleted: Int
     public var phase: LoopPhase
     public var directStatus: DirectCheckStatus
     public var isReverifyRound: Bool
+    public var reverifyRemainingCount: Int
     public var lastRoundCompletedAt: Date?
     public var rateLimitWarning: String?
+    public var statusNote: String?
     public var updatedAt: Date
 
     public init(
         roundNumber: Int = 0,
+        sessionRoundsCompleted: Int = 0,
         phase: LoopPhase = .idle,
         directStatus: DirectCheckStatus = .unchecked,
         isReverifyRound: Bool = false,
+        reverifyRemainingCount: Int = 0,
         lastRoundCompletedAt: Date? = nil,
         rateLimitWarning: String? = nil,
+        statusNote: String? = nil,
         updatedAt: Date = Date()
     ) {
         self.roundNumber = roundNumber
+        self.sessionRoundsCompleted = sessionRoundsCompleted
         self.phase = phase
         self.directStatus = directStatus
         self.isReverifyRound = isReverifyRound
+        self.reverifyRemainingCount = reverifyRemainingCount
         self.lastRoundCompletedAt = lastRoundCompletedAt
         self.rateLimitWarning = rateLimitWarning
+        self.statusNote = statusNote
         self.updatedAt = updatedAt
     }
 }

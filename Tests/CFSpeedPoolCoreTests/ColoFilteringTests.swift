@@ -117,7 +117,7 @@ struct ColoDirectoryTests {
         }
         """
         let migratedDefault = try JSONDecoder().decode(AppConfig.self, from: Data(v2EmptyJSON.utf8))
-        #expect(migratedDefault.configVersion == 3)
+        #expect(migratedDefault.configVersion == 4)
         #expect(migratedDefault.coloFilterMode == .byRegion)
         #expect(migratedDefault.selectedCountries == ["US"])
         #expect(migratedDefault.selectedSubregions == ["us-west"])
@@ -133,7 +133,7 @@ struct ColoDirectoryTests {
         }
         """
         let migratedCustom = try JSONDecoder().decode(AppConfig.self, from: Data(v2CustomJSON.utf8))
-        #expect(migratedCustom.configVersion == 3)
+        #expect(migratedCustom.configVersion == 4)
         #expect(migratedCustom.coloFilterMode == .byRegion)
         #expect(migratedCustom.selectedCountries == [])
         #expect(migratedCustom.selectedSubregions == [])
@@ -141,7 +141,7 @@ struct ColoDirectoryTests {
         #expect(migratedCustom.effectiveAllowedColos == Set(["HKG", "NRT"]))
         #expect(migratedCustom.coloFilterSummary == "HKG/NRT")
 
-        // Case 3: v3 with explicit .any -> preserved untouched
+        // Case 3: v3 with explicit .any -> preserved untouched, bumped to v4
         let v3AnyJSON = """
         {
             "configVersion": 3,
@@ -152,7 +152,7 @@ struct ColoDirectoryTests {
         }
         """
         let decodedV3Any = try JSONDecoder().decode(AppConfig.self, from: Data(v3AnyJSON.utf8))
-        #expect(decodedV3Any.configVersion == 3)
+        #expect(decodedV3Any.configVersion == 4)
         #expect(decodedV3Any.coloFilterMode == .any)
         #expect(decodedV3Any.effectiveAllowedColos.isEmpty)
         #expect(decodedV3Any.coloFilterSummary == "不限")

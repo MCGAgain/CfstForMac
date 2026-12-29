@@ -41,10 +41,17 @@ public actor LoopScheduler {
 
     private var snapshot = TestProgressSnapshot()
     private var loopTask: Task<Void, Never>?
+    private var manualReverifyTask: Task<Void, Never>?
     private var loopGeneration: UInt64 = 0
     private var isRunning = false
+    private var isManualReverifying = false
     private var exploreRoundsSinceReverify = 0
     private var pendingImmediateReverify = false
+    private var manualReverifyQueue: [String] = []
+    private var manualReverifyTotal = 0
+    private var manualReverifyCompleted = 0
+    private var autoReverifyTotal = 0
+    private var autoReverifyCompleted = 0
     private var onProgress: (@Sendable (TestProgressSnapshot) -> Void)?
     private let activityGuard = ActivityGuard()
 
@@ -83,12 +90,47 @@ public actor LoopScheduler {
         isRunning
     }
 
+    public func isManualReverifyActive() -> Bool {
+        isManualReverifying
+    }
+
     public func updateConfig(_ newConfig: AppConfig) {
         config = newConfig
     }
 
     public func updateSourceManager(_ newSourceManager: IPSourceManager) {
         sourceManager = newSourceManager
+    }
+
+    /// Validates mode-specific prerequisites before starting a round. Returns `nil` if valid.
+    public static func validatePrerequisites(for config: AppConfig) -> String? {
+        switch config.benchmarkMode {
+        case .directHTTP:
+            guard let url = URL(string: config.testURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  url.host != nil else {
+                return "测速 URL 格式无效，请在设置中填写完整的 https:// 地址"
+            }
+            return nil
+
+        case .vlessProxy:
+            do {
+                _ = try VLESSConfig.parse(config.vlessShareURI)
+            } catch {
+                return "\(error)"
+            }
+            guard XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath) != nil else {
+                return XrayProxyError.xrayBinaryNotFound.description
+            }
+            guard let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  delayURL.host != nil else {
+                return "真连接延迟 URL 无效，请在设置中检查"
+            }
+            guard let dlURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  dlURL.host != nil else {
+                return "代理下载测速 URL 无效，请在设置中检查"
+            }
+            return nil
+        }
     }
 
     // MARK: - Direct Check
@@ -110,7 +152,19 @@ public actor LoopScheduler {
 
     public func start() {
         guard !isRunning else { return }
+        if isManualReverifying {
+            cancelManualReverifyInternal()
+        }
+
+        if let prerequisiteError = Self.validatePrerequisites(for: config) {
+            snapshot.statusNote = nil
+            updatePhase(.error(message: prerequisiteError))
+            return
+        }
+
         isRunning = true
+        snapshot.sessionRoundsCompleted = 0
+        snapshot.statusNote = nil
         loopGeneration &+= 1
         let generation = loopGeneration
         activityGuard.begin(reason: "CFSpeedPool active speed test")
@@ -121,41 +175,118 @@ public actor LoopScheduler {
     }
 
     public func pause() {
+        let wasManual = isManualReverifying
         isRunning = false
+        isManualReverifying = false
         loopGeneration &+= 1
         loopTask?.cancel()
         loopTask = nil
+        manualReverifyTask?.cancel()
+        manualReverifyTask = nil
+        clearManualReverifyQueue()
+        autoReverifyTotal = 0
+        autoReverifyCompleted = 0
+        snapshot.isReverifyRound = false
+        snapshot.reverifyRemainingCount = 0
         activityGuard.end()
-        updatePhase(.paused)
+        updatePhase(wasManual ? .idle : .paused)
     }
 
     public func stop() async {
         isRunning = false
+        isManualReverifying = false
         loopGeneration &+= 1
         let taskToWait = loopTask
+        let manualToWait = manualReverifyTask
         loopTask?.cancel()
         loopTask = nil
+        manualReverifyTask?.cancel()
+        manualReverifyTask = nil
+        clearManualReverifyQueue()
+        autoReverifyTotal = 0
+        autoReverifyCompleted = 0
         await taskToWait?.value
+        await manualToWait?.value
         activityGuard.end()
         try? await poolStore.save()
         snapshot.rateLimitWarning = nil
+        snapshot.isReverifyRound = false
+        snapshot.reverifyRemainingCount = 0
+        snapshot.statusNote = nil
         updatePhase(.idle)
     }
 
     // MARK: - Manual Reverify Triggers
 
+    /// Triggers a full-pool batched reverify: every IP currently in the pool (ordered oldest-first)
+    /// is reverified in batches of `config.reverifyBatchSize`, separated by `config.roundCooldownSec`.
     public func triggerReverifyNow() async {
-        if isRunning {
-            pendingImmediateReverify = true
+        if let prerequisiteError = Self.validatePrerequisites(for: config) {
+            updatePhase(.error(message: prerequisiteError))
             return
         }
 
-        // Run a standalone reverify round when loop is idle/paused
-        activityGuard.begin(reason: "CFSpeedPool manual reverify")
-        defer { activityGuard.end() }
+        let allIPs = await poolStore.allEntriesOldestFirst().map(\.ip)
+        guard !allIPs.isEmpty else { return }
 
+        if isRunning {
+            manualReverifyQueue = allIPs
+            manualReverifyTotal = allIPs.count
+            manualReverifyCompleted = 0
+            pendingImmediateReverify = true
+            snapshot.reverifyRemainingCount = allIPs.count
+            snapshot.statusNote = "已预约全池复测（共 \(allIPs.count) 个 IP，每批 \(max(1, config.reverifyBatchSize)) 个）"
+            snapshot.updatedAt = Date()
+            emitProgress()
+            return
+        }
+
+        guard !isManualReverifying else { return }
+        isManualReverifying = true
+        loopGeneration &+= 1
+        let generation = loopGeneration
+        snapshot.statusNote = nil
+        activityGuard.begin(reason: "CFSpeedPool full-pool manual reverify")
+
+        let task: Task<Void, Never> = Task { [weak self] in
+            await self?.runStandaloneFullPoolReverify(initialIPs: allIPs, generation: generation)
+        }
+        manualReverifyTask = task
+        await task.value
+    }
+
+    private func cancelManualReverifyInternal() {
+        isManualReverifying = false
+        manualReverifyTask?.cancel()
+        manualReverifyTask = nil
+        clearManualReverifyQueue()
+        snapshot.isReverifyRound = false
+        snapshot.reverifyRemainingCount = 0
+    }
+
+    private func clearManualReverifyQueue() {
+        pendingImmediateReverify = false
+        manualReverifyQueue.removeAll()
+        manualReverifyTotal = 0
+        manualReverifyCompleted = 0
+    }
+
+    private func runStandaloneFullPoolReverify(initialIPs: [String], generation: UInt64) async {
+        defer {
+            if generation == loopGeneration {
+                isManualReverifying = false
+                manualReverifyTask = nil
+                snapshot.isReverifyRound = false
+                snapshot.reverifyRemainingCount = 0
+                activityGuard.end()
+            }
+        }
+
+        guard !Task.isCancelled, generation == loopGeneration, isManualReverifying else { return }
         _ = InterfaceDetector.raiseFileDescriptorLimit(to: 4096)
+
         guard let (nwInterface, info) = await InterfaceDetector.resolveNWInterface(preferredName: config.selectedInterfaceName) else {
+            guard !Task.isCancelled, generation == loopGeneration else { return }
             snapshot.directStatus = .failed(message: "未检测到可用的物理网卡")
             updatePhase(.error(message: "未检测到可用的物理网卡"))
             return
@@ -167,7 +298,7 @@ public actor LoopScheduler {
             interface: nwInterface,
             interfaceName: info.name
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation == loopGeneration, isManualReverifying else { return }
         snapshot.directStatus = directStatus
         emitProgress()
 
@@ -186,10 +317,88 @@ public actor LoopScheduler {
             break
         }
 
+        let batchSize = max(1, config.reverifyBatchSize)
+        var remainingQueue = initialIPs
+        let totalCount = initialIPs.count
+        var completedCount = 0
+
         snapshot.isReverifyRound = true
-        await runReverifyRound(interface: nwInterface, isManual: true)
+        snapshot.reverifyRemainingCount = totalCount
+        emitProgress()
+
+        while !remainingQueue.isEmpty && !Task.isCancelled && generation == loopGeneration && isManualReverifying {
+            guard let (batchInterface, _) = await InterfaceDetector.resolveNWInterface(preferredName: config.selectedInterfaceName) else {
+                snapshot.directStatus = .failed(message: "物理网卡不可用")
+                updatePhase(.error(message: "物理网卡不可用"))
+                return
+            }
+
+            let batchIPs = Array(remainingQueue.prefix(batchSize))
+            remainingQueue.removeFirst(min(batchSize, remainingQueue.count))
+
+            let batchEntries = await poolStore.entries(forIPs: batchIPs)
+            let skippedRemoved = batchIPs.count - batchEntries.count
+            completedCount += skippedRemoved
+
+            for entry in batchEntries {
+                if Task.isCancelled || generation != loopGeneration || !isManualReverifying { break }
+                completedCount += 1
+                snapshot.reverifyRemainingCount = max(0, totalCount - completedCount + 1)
+                updatePhase(.reverifying(currentIP: entry.ip, completed: completedCount, total: totalCount))
+
+                if let result = await engine.reverifySingle(
+                    ip: entry.ip,
+                    port: entry.port,
+                    config: config,
+                    interface: batchInterface
+                ) {
+                    if snapshot.rateLimitWarning != nil {
+                        snapshot.rateLimitWarning = nil
+                        snapshot.updatedAt = Date()
+                        emitProgress()
+                    }
+                    try? await poolStore.merge([result], persist: true)
+                } else if !Task.isCancelled {
+                    try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+                }
+            }
+
+            if Task.isCancelled || generation != loopGeneration || !isManualReverifying { break }
+
+            if config.lanAutoSyncAfterRound && !config.lanSyncPeers.isEmpty {
+                _ = await lanSyncService.syncAll(
+                    peers: config.lanSyncPeers,
+                    poolStore: poolStore,
+                    preferredInterfaceName: config.selectedInterfaceName
+                )
+            }
+
+            snapshot.lastRoundCompletedAt = Date()
+            snapshot.reverifyRemainingCount = remainingQueue.count
+            emitProgress()
+
+            if !remainingQueue.isEmpty {
+                let cooldown = max(0, config.roundCooldownSec)
+                if cooldown > 0 {
+                    for remaining in stride(from: cooldown, through: 1, by: -1) {
+                        if Task.isCancelled || generation != loopGeneration || !isManualReverifying {
+                            break
+                        }
+                        updatePhase(.coolingDown(remainingSeconds: remaining))
+                        do {
+                            try await Task.sleep(nanoseconds: 1_000_000_000)
+                        } catch {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        guard !Task.isCancelled, generation == loopGeneration, isManualReverifying else { return }
         snapshot.isReverifyRound = false
-        snapshot.lastRoundCompletedAt = Date()
+        snapshot.reverifyRemainingCount = 0
+        snapshot.statusNote = "全池复测完成（共 \(totalCount) 个 IP）"
         updatePhase(.idle)
     }
 
@@ -274,6 +483,12 @@ public actor LoopScheduler {
         }
 
         while !Task.isCancelled && isRunning && generation == loopGeneration {
+            if let prerequisiteError = Self.validatePrerequisites(for: config) {
+                isRunning = false
+                updatePhase(.error(message: prerequisiteError))
+                return
+            }
+
             guard let (roundInterface, _) = await InterfaceDetector.resolveNWInterface(preferredName: config.selectedInterfaceName) else {
                 guard !Task.isCancelled, generation == loopGeneration, isRunning else { return }
                 snapshot.directStatus = .failed(message: "物理网卡不可用")
@@ -284,8 +499,13 @@ public actor LoopScheduler {
 
             guard !Task.isCancelled, generation == loopGeneration, isRunning else { return }
             snapshot.roundNumber += 1
+            snapshot.statusNote = nil
 
-            let isManualReverify = pendingImmediateReverify
+            let hasManualQueue = !manualReverifyQueue.isEmpty
+            let isManualReverify = pendingImmediateReverify || hasManualQueue
+            if !isManualReverify {
+                snapshot.sessionRoundsCompleted += 1
+            }
             let shouldReverify = await shouldTriggerReverify(
                 isManual: isManualReverify,
                 exploreRoundsSinceReverify: exploreRoundsSinceReverify
@@ -293,11 +513,33 @@ public actor LoopScheduler {
 
             if shouldReverify {
                 pendingImmediateReverify = false
-                exploreRoundsSinceReverify = 0
                 snapshot.isReverifyRound = true
-                await runReverifyRound(interface: roundInterface, isManual: isManualReverify, generation: generation)
+
+                if !manualReverifyQueue.isEmpty {
+                    await runManualReverifyBatch(interface: roundInterface, generation: generation)
+                    if manualReverifyQueue.isEmpty {
+                        exploreRoundsSinceReverify = 0
+                        manualReverifyTotal = 0
+                        manualReverifyCompleted = 0
+                        snapshot.reverifyRemainingCount = 0
+                        snapshot.statusNote = "全池复测已完成"
+                    }
+                } else {
+                    let remainingAfterBatch = await runAutoStaleReverifyBatch(interface: roundInterface, generation: generation)
+                    if remainingAfterBatch == 0 {
+                        exploreRoundsSinceReverify = 0
+                        autoReverifyTotal = 0
+                        autoReverifyCompleted = 0
+                        snapshot.reverifyRemainingCount = 0
+                    } else {
+                        // Keep exploreRoundsSinceReverify at threshold so the next round after cooldown
+                        // continues draining the remaining stale entries batch by batch.
+                        snapshot.reverifyRemainingCount = remainingAfterBatch
+                    }
+                }
             } else {
                 snapshot.isReverifyRound = false
+                snapshot.reverifyRemainingCount = 0
                 await runExploreRound(interface: roundInterface, generation: generation)
                 exploreRoundsSinceReverify += 1
             }
@@ -316,6 +558,18 @@ public actor LoopScheduler {
 
             snapshot.lastRoundCompletedAt = Date()
             emitProgress()
+
+            // Auto-pause guardrail (protects VPS / CF quota when maxAutoRounds > 0)
+            if config.maxAutoRounds > 0
+                && snapshot.sessionRoundsCompleted >= config.maxAutoRounds
+                && manualReverifyQueue.isEmpty {
+                isRunning = false
+                snapshot.isReverifyRound = false
+                snapshot.reverifyRemainingCount = 0
+                snapshot.statusNote = "已达到自动暂停轮数上限（\(config.maxAutoRounds) 轮）"
+                updatePhase(.paused)
+                break
+            }
 
             // Cooldown countdown
             let cooldown = max(0, config.roundCooldownSec)
@@ -403,23 +657,39 @@ public actor LoopScheduler {
         return !stale.isEmpty
     }
 
-    private func runReverifyRound(interface: NWInterface, isManual: Bool, generation: UInt64? = nil) async {
-        let staleEntries = await poolStore.pickStaleEntries(
-            batchSize: config.reverifyBatchSize,
-            onlyOlderThanStaleHours: !isManual
-        )
-        guard !staleEntries.isEmpty else { return }
+    /// Computes sequential reverify batches of size `batchSize` across all target entries.
+    internal static func splitIntoReverifyBatches<T>(_ items: [T], batchSize: Int) -> [[T]] {
+        let size = max(1, batchSize)
+        guard !items.isEmpty else { return [] }
+        var batches: [[T]] = []
+        var idx = 0
+        while idx < items.count {
+            let end = min(idx + size, items.count)
+            batches.append(Array(items[idx..<end]))
+            idx = end
+        }
+        return batches
+    }
 
-        let total = staleEntries.count
-        for (index, entry) in staleEntries.enumerated() {
-            if Task.isCancelled { break }
-            if let generation, (generation != loopGeneration || !isRunning) { break }
+    private func runManualReverifyBatch(interface: NWInterface, generation: UInt64) async {
+        let batchSize = max(1, config.reverifyBatchSize)
+        let batchIPs = Array(manualReverifyQueue.prefix(batchSize))
+        manualReverifyQueue.removeFirst(min(batchSize, manualReverifyQueue.count))
 
-            if let generation {
-                updatePhaseIfCurrent(.reverifying(currentIP: entry.ip, completed: index + 1, total: total), generation: generation)
-            } else {
-                updatePhase(.reverifying(currentIP: entry.ip, completed: index + 1, total: total))
-            }
+        let batchEntries = await poolStore.entries(forIPs: batchIPs)
+        let skippedRemoved = batchIPs.count - batchEntries.count
+        manualReverifyCompleted += skippedRemoved
+
+        let total = max(manualReverifyTotal, manualReverifyCompleted + batchEntries.count + manualReverifyQueue.count)
+
+        for entry in batchEntries {
+            if Task.isCancelled || generation != loopGeneration || !isRunning { break }
+            manualReverifyCompleted += 1
+            snapshot.reverifyRemainingCount = max(0, total - manualReverifyCompleted + 1)
+            updatePhaseIfCurrent(
+                .reverifying(currentIP: entry.ip, completed: manualReverifyCompleted, total: total),
+                generation: generation
+            )
 
             if let result = await engine.reverifySingle(
                 ip: entry.ip,
@@ -437,6 +707,51 @@ public actor LoopScheduler {
                 try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
             }
         }
+
+        snapshot.reverifyRemainingCount = manualReverifyQueue.count
+    }
+
+    private func runAutoStaleReverifyBatch(interface: NWInterface, generation: UInt64) async -> Int {
+        let allStale = await poolStore.allEntriesOldestFirst(onlyOlderThanStaleHours: true)
+        guard !allStale.isEmpty else { return 0 }
+
+        if autoReverifyTotal == 0 {
+            autoReverifyTotal = allStale.count
+            autoReverifyCompleted = 0
+        }
+
+        let batchSize = max(1, config.reverifyBatchSize)
+        let batchEntries = Array(allStale.prefix(batchSize))
+        let total = max(autoReverifyTotal, autoReverifyCompleted + allStale.count)
+
+        for entry in batchEntries {
+            if Task.isCancelled || generation != loopGeneration || !isRunning { break }
+            autoReverifyCompleted += 1
+            snapshot.reverifyRemainingCount = max(0, total - autoReverifyCompleted + 1)
+            updatePhaseIfCurrent(
+                .reverifying(currentIP: entry.ip, completed: autoReverifyCompleted, total: total),
+                generation: generation
+            )
+
+            if let result = await engine.reverifySingle(
+                ip: entry.ip,
+                port: entry.port,
+                config: config,
+                interface: interface
+            ) {
+                if snapshot.rateLimitWarning != nil {
+                    snapshot.rateLimitWarning = nil
+                    snapshot.updatedAt = Date()
+                    emitProgress()
+                }
+                try? await poolStore.merge([result], persist: true)
+            } else if !Task.isCancelled {
+                try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+            }
+        }
+
+        let remaining = await poolStore.allEntriesOldestFirst(onlyOlderThanStaleHours: true).count
+        return remaining
     }
 
     // MARK: - Helpers

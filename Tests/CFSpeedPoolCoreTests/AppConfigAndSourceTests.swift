@@ -14,7 +14,11 @@ struct AppConfigAndSourceTests {
         // Missing file returns default config
         let defaultLoaded = try AppConfig.load(from: configURL)
         #expect(defaultLoaded == AppConfig())
-        #expect(defaultLoaded.configVersion == 3)
+        #expect(defaultLoaded.configVersion == 4)
+        #expect(defaultLoaded.benchmarkMode == .directHTTP)
+        #expect(defaultLoaded.proxyDownloadDurationSec == 5.0)
+        #expect(defaultLoaded.proxyDownloadMaxMB == 15.0)
+        #expect(defaultLoaded.maxAutoRounds == 0)
         #expect(defaultLoaded.coloFilterMode == .byRegion)
         #expect(defaultLoaded.selectedCountries == ["US"])
         #expect(defaultLoaded.selectedSubregions == ["us-west"])
@@ -56,7 +60,7 @@ struct AppConfigAndSourceTests {
     @Test func appConfigDecodesPartialJSONWithDefaults() throws {
         let json = #"{"poolCapacity": 25, "expectedCountryCode": "US"}"#
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
-        #expect(decoded.configVersion == 3)
+        #expect(decoded.configVersion == 4)
         #expect(decoded.poolCapacity == 25)
         #expect(decoded.expectedCountryCode == "US")
         #expect(decoded.port == 443)
@@ -82,7 +86,7 @@ struct AppConfigAndSourceTests {
         }
         """
         let migrated = try JSONDecoder().decode(AppConfig.self, from: Data(v1DefaultsJSON.utf8))
-        #expect(migrated.configVersion == 3)
+        #expect(migrated.configVersion == 4)
         #expect(migrated.concurrency == 80)
         #expect(migrated.maxSamplePerRound == 500)
         #expect(migrated.downloadDurationSec == 10.0)
@@ -103,7 +107,7 @@ struct AppConfigAndSourceTests {
         }
         """
         let preserved = try JSONDecoder().decode(AppConfig.self, from: Data(v1CustomJSON.utf8))
-        #expect(preserved.configVersion == 3)
+        #expect(preserved.configVersion == 4)
         #expect(preserved.concurrency == 100)
         #expect(preserved.maxSamplePerRound == 400)
         #expect(preserved.downloadDurationSec == 6.0)
@@ -122,7 +126,7 @@ struct AppConfigAndSourceTests {
         }
         """
         let v2Decoded = try JSONDecoder().decode(AppConfig.self, from: Data(v2ExplicitJSON.utf8))
-        #expect(v2Decoded.configVersion == 3)
+        #expect(v2Decoded.configVersion == 4)
         #expect(v2Decoded.concurrency == 150)
         #expect(v2Decoded.maxSamplePerRound == 300)
         #expect(v2Decoded.downloadDurationSec == 8.0)

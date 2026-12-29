@@ -69,11 +69,19 @@ struct MainWindowView: View {
                     appState.toggleStartPause()
                 } label: {
                     Label(
-                        appState.isLoopRunning ? "暂停测速" : "开始测速",
-                        systemImage: appState.isLoopRunning ? "pause.fill" : "play.fill"
+                        appState.isReverifyingManual
+                            ? "停止复测"
+                            : (appState.isLoopRunning ? "暂停测速" : "开始测速"),
+                        systemImage: (appState.isLoopRunning || appState.isReverifyingManual)
+                            ? "pause.fill"
+                            : "play.fill"
                     )
                 }
-                .help(appState.isLoopRunning ? "暂停后台循环测速" : "开始通过物理网卡直连循环测速")
+                .help(
+                    appState.isReverifyingManual
+                        ? "停止当前全池分批复测"
+                        : (appState.isLoopRunning ? "暂停循环测速" : "开始通过物理网卡直连循环测速")
+                )
 
                 Button {
                     appState.triggerReverifyNow()
@@ -81,7 +89,7 @@ struct MainWindowView: View {
                     Label("立即复测", systemImage: "arrow.clockwise")
                 }
                 .disabled(appState.entries.isEmpty || appState.isReverifyingManual)
-                .help("立即复测缓冲池内最久未更新的 IP")
+                .help("按每批 \(appState.config.reverifyBatchSize) 个、间隔 \(appState.config.roundCooldownSec)s 复测缓冲池内全部 IP")
             }
 
             ToolbarItem(placement: .principal) {
@@ -209,12 +217,15 @@ struct MainWindowView: View {
                 }
                 .width(min: 105, ideal: 120)
 
-                TableColumn("平均延迟 (ms)", value: \.avgLatencyMs) { entry in
+                TableColumn(
+                    appState.config.benchmarkMode == .vlessProxy ? "真连接延迟 (ms)" : "平均延迟 (ms)",
+                    value: \.avgLatencyMs
+                ) { entry in
                     Text(String(format: "%.1f", entry.avgLatencyMs))
                         .monospacedDigit()
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .width(min: 95, ideal: 110)
+                .width(min: 105, ideal: 118)
 
                 TableColumn("丢包率", value: \.lossRate) { entry in
                     Text(String(format: "%.1f%%", entry.lossRate * 100.0))
@@ -298,7 +309,7 @@ struct MainWindowView: View {
         let round = appState.progress.roundNumber
         switch appState.progress.phase {
         case .idle:
-            return nil
+            return appState.progress.statusNote
         case .checkingDirect:
             return "正在校验直连出口…"
         case .sampling:
@@ -306,12 +317,19 @@ struct MainWindowView: View {
         case let .probing(completed, total):
             return "第 \(round) 轮 · 延迟探测 \(completed)/\(total)"
         case let .downloading(ip, completed, total):
-            return "第 \(round) 轮 · 下载测速 \(completed)/\(total) (\(ip))"
+            let verb = appState.config.benchmarkMode == .vlessProxy ? "VLESS 实测" : "下载测速"
+            return "第 \(round) 轮 · \(verb) \(completed)/\(total) (\(ip))"
         case let .reverifying(ip, completed, total):
-            return "复测池内 IP \(completed)/\(total) (\(ip))"
+            return "全池复测 \(completed)/\(total) (\(ip))"
         case let .coolingDown(remaining):
+            if appState.progress.isReverifyRound && appState.progress.reverifyRemainingCount > 0 {
+                return "复测批次完成 · 冷却 \(remaining)s（剩余 \(appState.progress.reverifyRemainingCount) 个）"
+            }
             return "第 \(round) 轮完成 · 冷却 \(remaining)s"
         case .paused:
+            if let note = appState.progress.statusNote, !note.isEmpty {
+                return note
+            }
             return round > 0 ? "已暂停（已完成 \(round) 轮）" : "已暂停"
         case let .error(message):
             return "异常：\(message)"
@@ -432,6 +450,19 @@ private struct BottomStatusBarView: View {
 
             Text("已完成轮次：\(appState.progress.roundNumber)")
                 .monospacedDigit()
+
+            Label(
+                appState.config.benchmarkMode == .vlessProxy ? "VLESS 代理实测" : "直连 HTTP",
+                systemImage: appState.config.benchmarkMode == .vlessProxy ? "bolt.shield" : "arrow.down.circle"
+            )
+            .foregroundStyle(appState.config.benchmarkMode == .vlessProxy ? .blue : .secondary)
+            .lineLimit(1)
+
+            if appState.config.maxAutoRounds > 0 {
+                Text("限轮 \(appState.progress.sessionRoundsCompleted)/\(appState.config.maxAutoRounds)")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
 
             Label("地区筛选: \(appState.config.coloFilterSummary)", systemImage: "globe")
                 .foregroundStyle(.secondary)

@@ -292,6 +292,34 @@ public actor IPPoolStore {
         return Array(sortedOldestFirst.prefix(limit))
     }
 
+    /// Returns all entries ordered oldest `lastTestedAt` first (optionally restricted to stale entries).
+    public func allEntriesOldestFirst(
+        now: Date = Date(),
+        onlyOlderThanStaleHours: Bool = false
+    ) -> [PoolEntry] {
+        guard !entries.isEmpty else { return [] }
+        let staleSeconds = max(0.0, config.staleHours) * 3600.0
+        let candidates: [PoolEntry]
+        if onlyOlderThanStaleHours {
+            candidates = entries.filter { now.timeIntervalSince($0.lastTestedAt) >= staleSeconds }
+        } else {
+            candidates = entries
+        }
+        return candidates.sorted { lhs, rhs in
+            if lhs.lastTestedAt != rhs.lastTestedAt {
+                return lhs.lastTestedAt < rhs.lastTestedAt
+            }
+            return lhs.ip < rhs.ip
+        }
+    }
+
+    /// Resolves a list of IPs against the current pool in the given order, omitting any that were removed.
+    public func entries(forIPs ips: [String]) -> [PoolEntry] {
+        guard !ips.isEmpty, !entries.isEmpty else { return [] }
+        let byIP = Dictionary(uniqueKeysWithValues: entries.map { ($0.ip, $0) })
+        return ips.compactMap { byIP[$0] }
+    }
+
     /// Toggles pin state for `ip` and returns the new pin state (or `nil` if not found).
     @discardableResult
     public func togglePin(ip: String, persist: Bool = true) throws -> Bool? {
