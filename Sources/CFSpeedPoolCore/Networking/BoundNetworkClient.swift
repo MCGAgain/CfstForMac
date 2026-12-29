@@ -283,12 +283,34 @@ public struct BoundNetworkClient: Sendable {
 
     // MARK: - Stage 1 HTTPing (HEAD)
 
+    public static let coloProbeURL = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
+
+    /// Lightweight Cloudflare colo probe that always hits `https://www.cloudflare.com/cdn-cgi/trace`
+    /// (decoupled from any download test URL such as `speed.cloudflare.com`) and succeeds whenever a
+    /// valid HTTP response with a `CF-Ray` header is returned.
+    public func probeColo(
+        ip: String,
+        port: Int = 443,
+        timeoutMs: Int = 1500,
+        interface: NWInterface
+    ) async throws -> HTTPHeadProbeResult {
+        try await httpHeadProbe(
+            ip: ip,
+            port: port,
+            url: Self.coloProbeURL,
+            timeoutMs: timeoutMs,
+            interface: interface,
+            acceptAnyStatusWithCFRay: true
+        )
+    }
+
     public func httpHeadProbe(
         ip: String,
         port: Int = 443,
         url: URL,
         timeoutMs: Int = 1500,
-        interface: NWInterface
+        interface: NWInterface,
+        acceptAnyStatusWithCFRay: Bool = false
     ) async throws -> HTTPHeadProbeResult {
         try Task.checkCancellation()
         guard let host = url.host, !host.isEmpty else {
@@ -323,8 +345,15 @@ public struct BoundNetworkClient: Sendable {
         let (header, _) = try await receiveHeaders(on: connection, queue: queue, timeoutSeconds: remaining)
         let totalMs = elapsedMilliseconds(since: start)
 
-        guard header.statusCode == 200 || header.statusCode == 301 || header.statusCode == 302 || header.statusCode == 307 || header.statusCode == 308 else {
-            throw BoundNetworkError.unexpectedHTTPStatus(header.statusCode)
+        if acceptAnyStatusWithCFRay {
+            let acceptableStatuses: Set<Int> = [200, 204, 301, 302, 403, 404]
+            guard acceptableStatuses.contains(header.statusCode), header.colo != nil else {
+                throw BoundNetworkError.unexpectedHTTPStatus(header.statusCode)
+            }
+        } else {
+            guard header.statusCode == 200 || header.statusCode == 301 || header.statusCode == 302 || header.statusCode == 307 || header.statusCode == 308 else {
+                throw BoundNetworkError.unexpectedHTTPStatus(header.statusCode)
+            }
         }
 
         return HTTPHeadProbeResult(

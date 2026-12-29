@@ -138,6 +138,7 @@ public actor LoopScheduler {
         await taskToWait?.value
         activityGuard.end()
         try? await poolStore.save()
+        snapshot.rateLimitWarning = nil
         updatePhase(.idle)
     }
 
@@ -361,12 +362,20 @@ public actor LoopScheduler {
         let downloads = await engine.runStage2Downloads(
             candidates: topProbes,
             config: config,
-            interface: interface
+            interface: interface,
+            onRateLimited: { [weak self] code in
+                Task { await self?.recordRateLimitWarning(statusCode: code, generation: generation) }
+            }
         ) { [weak self] currentIP, completed, total in
             Task { await self?.updatePhaseIfCurrent(.downloading(currentIP: currentIP, completed: completed, total: total), generation: generation) }
         }
 
         if !downloads.isEmpty && !Task.isCancelled && generation == loopGeneration {
+            if snapshot.rateLimitWarning != nil {
+                snapshot.rateLimitWarning = nil
+                snapshot.updatedAt = Date()
+                emitProgress()
+            }
             try? await poolStore.merge(downloads, persist: true)
         }
     }
@@ -418,6 +427,11 @@ public actor LoopScheduler {
                 config: config,
                 interface: interface
             ) {
+                if snapshot.rateLimitWarning != nil {
+                    snapshot.rateLimitWarning = nil
+                    snapshot.updatedAt = Date()
+                    emitProgress()
+                }
                 try? await poolStore.merge([result], persist: true)
             } else if !Task.isCancelled {
                 try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
@@ -426,6 +440,13 @@ public actor LoopScheduler {
     }
 
     // MARK: - Helpers
+
+    private func recordRateLimitWarning(statusCode: Int, generation: UInt64) {
+        guard generation == loopGeneration, isRunning else { return }
+        snapshot.rateLimitWarning = "测速源返回 HTTP \(statusCode) 限流，建议在设置中更换自建测速 URL 或调大轮次冷却时间"
+        snapshot.updatedAt = Date()
+        emitProgress()
+    }
 
     private func updatePhaseIfCurrent(_ phase: LoopPhase, generation: UInt64) {
         guard generation == loopGeneration, isRunning else { return }

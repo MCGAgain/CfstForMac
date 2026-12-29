@@ -32,6 +32,7 @@ public struct TestProgressSnapshot: Sendable, Equatable {
     public var directStatus: DirectCheckStatus
     public var isReverifyRound: Bool
     public var lastRoundCompletedAt: Date?
+    public var rateLimitWarning: String?
     public var updatedAt: Date
 
     public init(
@@ -40,6 +41,7 @@ public struct TestProgressSnapshot: Sendable, Equatable {
         directStatus: DirectCheckStatus = .unchecked,
         isReverifyRound: Bool = false,
         lastRoundCompletedAt: Date? = nil,
+        rateLimitWarning: String? = nil,
         updatedAt: Date = Date()
     ) {
         self.roundNumber = roundNumber
@@ -47,6 +49,7 @@ public struct TestProgressSnapshot: Sendable, Equatable {
         self.directStatus = directStatus
         self.isReverifyRound = isReverifyRound
         self.lastRoundCompletedAt = lastRoundCompletedAt
+        self.rateLimitWarning = rateLimitWarning
         self.updatedAt = updatedAt
     }
 }

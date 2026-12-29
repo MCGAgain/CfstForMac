@@ -157,6 +157,22 @@ struct ColoDirectoryTests {
         #expect(decodedV3Any.effectiveAllowedColos.isEmpty)
         #expect(decodedV3Any.coloFilterSummary == "不限")
     }
+
+    @Test("TestProgressSnapshot.rateLimitWarning defaults to nil and updates cleanly")
+    func progressSnapshotRateLimitWarning() {
+        var snapshot = TestProgressSnapshot()
+        #expect(snapshot.rateLimitWarning == nil)
+
+        let msg = "测速源返回 HTTP 429 限流，建议在设置中更换自建测速 URL 或调大轮次冷却时间"
+        snapshot.rateLimitWarning = msg
+        #expect(snapshot.rateLimitWarning == msg)
+
+        let copied = TestProgressSnapshot(rateLimitWarning: msg)
+        #expect(copied.rateLimitWarning == msg)
+
+        snapshot.rateLimitWarning = nil
+        #expect(snapshot.rateLimitWarning == nil)
+    }
 }
 
 @Suite("Live Stage 1 Colo Pre-Filtering Smoke Test")
@@ -190,5 +206,37 @@ struct Stage1ColoPreFilterLiveTests {
         #expect(passed.colo == "LAX")
         #expect(passed.sent == 3)
         #expect(!candidates.contains { $0.ip == "104.19.57.38" })
+    }
+
+    @Test("Stage 1 colo pre-filtering succeeds on 172.66.44.217 via www.cloudflare.com/cdn-cgi/trace even when testURL is speed.cloudflare.com")
+    func liveStage1DecoupledFromSpeedCloudflareURL() async throws {
+        let resolved = try #require(await InterfaceDetector.resolveNWInterface())
+        let engine = SpeedTestEngine()
+
+        var config = AppConfig()
+        config.testURL = "https://speed.cloudflare.com/__down?bytes=50000000"
+        config.testMode = .tcping
+        config.pingCount = 2
+        config.pingTimeoutMs = 3000
+        config.maxLatencyMs = 2000.0
+        config.maxLossRate = 0.5
+        config.downloadCount = 10
+        config.coloFilterMode = .byRegion
+        config.selectedCountries = ["US"]
+        config.selectedSubregions = ["us-west"]
+        config.coloFilter = []
+
+        let candidates = await engine.runStage1Probes(
+            ips: ["172.66.44.217"],
+            config: config,
+            interface: resolved.interface
+        )
+
+        #expect(candidates.count == 1)
+        let passed = try #require(candidates.first)
+        #expect(passed.ip == "172.66.44.217")
+        let colo = try #require(passed.colo)
+        #expect(config.effectiveAllowedColos.contains(colo))
+        #expect(passed.sent == 2)
     }
 }

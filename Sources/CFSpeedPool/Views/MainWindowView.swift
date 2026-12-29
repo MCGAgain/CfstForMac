@@ -18,6 +18,21 @@ struct MainWindowView: View {
                 )
             }
 
+            if let rateLimitWarning = appState.progress.rateLimitWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(rateLimitWarning)
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.orange.opacity(0.14))
+                Divider()
+            }
+
             if let errorMessage = appState.errorMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")

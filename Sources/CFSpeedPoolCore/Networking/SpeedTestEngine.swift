@@ -112,6 +112,7 @@ public actor SpeedTestEngine {
         candidates: [ProbeResult],
         config: AppConfig,
         interface: NWInterface,
+        onRateLimited: (@Sendable (Int) -> Void)? = nil,
         onProgress: (@Sendable (String, Int, Int) -> Void)? = nil
     ) async -> [DownloadResult] {
         guard !candidates.isEmpty, let testURL = URL(string: config.testURL) else {
@@ -122,6 +123,8 @@ public actor SpeedTestEngine {
 
         var results: [DownloadResult] = []
         results.reserveCapacity(candidates.count)
+        var reported429 = false
+        var saw403 = false
 
         let total = candidates.count
         for (index, probe) in candidates.enumerated() {
@@ -150,10 +153,24 @@ public actor SpeedTestEngine {
                 }
 
                 results.append(download)
+            } catch BoundNetworkError.unexpectedHTTPStatus(let code) {
+                if code == 429 {
+                    if !reported429 {
+                        reported429 = true
+                        onRateLimited?(429)
+                    }
+                } else if code == 403 {
+                    saw403 = true
+                }
+                continue
             } catch {
                 // Skip failed IP and continue serial download queue
                 continue
             }
+        }
+
+        if results.isEmpty && !reported429 && saw403 {
+            onRateLimited?(403)
         }
 
         return results
@@ -218,8 +235,6 @@ public actor SpeedTestEngine {
 
     // MARK: - Private Probe Helper
 
-    private static let fallbackColoProbeURL = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
-
     private static func probeSingleIP(
         ip: String,
         port: Int,
@@ -237,15 +252,14 @@ public actor SpeedTestEngine {
         var sentCount = 0
 
         if !allowedColos.isEmpty {
-            // Stage 1 colo pre-filtering: probe CF-Ray on the first request and early-exit on mismatch.
+            // Stage 1 colo pre-filtering: ALWAYS probe CF-Ray via www.cloudflare.com/cdn-cgi/trace
+            // (completely decoupled from config.testURL to avoid triggering 429 on download endpoints).
             if !Task.isCancelled {
                 sentCount = 1
-                let coloURL = testURL ?? fallbackColoProbeURL
                 do {
-                    let res = try await client.httpHeadProbe(
+                    let res = try await client.probeColo(
                         ip: ip,
                         port: port,
-                        url: coloURL,
                         timeoutMs: timeoutMs,
                         interface: interface
                     )
