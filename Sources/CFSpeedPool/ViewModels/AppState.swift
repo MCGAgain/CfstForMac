@@ -311,9 +311,28 @@ final class AppState {
             do {
                 try await poolStore.remove(ip: ip)
                 await reloadEntries()
+                if selectedEntryID == ip {
+                    selectedEntryID = nil
+                }
                 showToast("已移出 \(ip)")
             } catch {
                 errorMessage = "移除条目失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func clearPool(keepPinned: Bool) {
+        Task {
+            do {
+                try await poolStore.clear(keepPinned: keepPinned, persist: true)
+                await reloadEntries()
+                if let selectedID = selectedEntryID,
+                   !entries.contains(where: { $0.id == selectedID }) {
+                    selectedEntryID = nil
+                }
+                showToast(keepPinned ? "已清空未置顶条目" : "已清空缓冲池")
+            } catch {
+                errorMessage = "清空缓冲池失败: \(error.localizedDescription)"
             }
         }
     }

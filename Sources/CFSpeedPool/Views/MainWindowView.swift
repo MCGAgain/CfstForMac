@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainWindowView: View {
     @Bindable var appState: AppState
+    @State private var showClearPoolConfirmation = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -98,6 +99,14 @@ struct MainWindowView: View {
                     .help("从已配置的 \(appState.config.lanSyncPeers.count) 个局域网对端拉取并合并优选 IP")
                 }
 
+                Button {
+                    showClearPoolConfirmation = true
+                } label: {
+                    Label("清空缓冲池", systemImage: "trash")
+                }
+                .disabled(appState.entries.isEmpty)
+                .help("清空缓冲池")
+
                 Menu {
                     Button("导出全部 CSV…") {
                         appState.exportCSV()
@@ -114,6 +123,21 @@ struct MainWindowView: View {
                 .disabled(appState.entries.isEmpty)
                 .help("导出优选 IP 缓冲池")
             }
+        }
+        .confirmationDialog(
+            "确定清空当前缓冲池？",
+            isPresented: $showClearPoolConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("仅清空未置顶", role: .destructive) {
+                appState.clearPool(keepPinned: true)
+            }
+            Button("全部清空（含置顶）", role: .destructive) {
+                appState.clearPool(keepPinned: false)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清空操作会立即同步保存到本地，无法撤销。")
         }
     }
 

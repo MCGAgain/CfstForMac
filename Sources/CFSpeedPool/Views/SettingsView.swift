@@ -397,6 +397,7 @@ private struct NetworkSettingsTab: View {
 
 private struct PoolScoringSettingsTab: View {
     @Bindable var appState: AppState
+    @State private var showClearPoolConfirmation = false
 
     var body: some View {
         Form {
@@ -538,8 +539,43 @@ private struct PoolScoringSettingsTab: View {
                     appState.applyConfigChange()
                 }
             }
+
+            Section("数据管理") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前缓冲池共有 \(appState.entries.count) 条记录")
+                            .font(.callout)
+                            .monospacedDigit()
+                        Text("可选择仅清空未置顶条目，或彻底清空全部记录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        showClearPoolConfirmation = true
+                    } label: {
+                        Label("清空缓冲池", systemImage: "trash")
+                    }
+                    .disabled(appState.entries.isEmpty)
+                }
+            }
         }
         .formStyle(.grouped)
+        .confirmationDialog(
+            "确定清空当前缓冲池？",
+            isPresented: $showClearPoolConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("仅清空未置顶", role: .destructive) {
+                appState.clearPool(keepPinned: true)
+            }
+            Button("全部清空（含置顶）", role: .destructive) {
+                appState.clearPool(keepPinned: false)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清空操作会立即同步保存到本地，无法撤销。")
+        }
     }
 }
 
