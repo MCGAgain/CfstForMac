@@ -27,7 +27,7 @@ struct SettingsView: View {
                     Label("局域网共享", systemImage: "bonjour")
                 }
         }
-        .frame(width: 600, height: 540)
+        .frame(width: 620, height: 580)
         .padding(8)
     }
 }
@@ -591,8 +591,122 @@ private struct IPSourceSettingsTab: View {
                     }
             }
 
-            Section("机房地区码过滤") {
-                TextField("留空表示不过滤，逗号分隔如 HKG,NRT,SJC", text: $appState.coloFilterText)
+            Section("地区与机房筛选") {
+                Picker("筛选模式", selection: $appState.config.coloFilterMode) {
+                    Text("不限（全部机房）").tag(ColoFilterMode.any)
+                    Text("按国家与地区筛选").tag(ColoFilterMode.byRegion)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: appState.config.coloFilterMode) { _, _ in
+                    appState.applyConfigChange()
+                }
+
+                if appState.config.coloFilterMode == .byRegion {
+                    HStack {
+                        Text("快捷预设")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重置为美国西部（洛杉矶 VPS 默认）") {
+                            appState.resetColoFilterToUSWest()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("国家 / 地区（多选）")
+                            .font(.callout.weight(.medium))
+
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 86), spacing: 8)],
+                            alignment: .leading,
+                            spacing: 8
+                        ) {
+                            ForEach(ColoDirectory.countries) { country in
+                                let selected = appState.isCountrySelected(country.code)
+                                Button {
+                                    appState.toggleCountry(country)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption)
+                                        Text(country.name)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(selected ? .accentColor : nil)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    let multiSubregionCountries = ColoDirectory.countries.filter {
+                        appState.isCountrySelected($0.code) && $0.hasMultipleSubregions
+                    }
+                    if !multiSubregionCountries.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("细分区域（多选）")
+                                .font(.callout.weight(.medium))
+
+                            ForEach(multiSubregionCountries) { country in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if multiSubregionCountries.count > 1 {
+                                        Text(country.name)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    ForEach(country.subregions) { subregion in
+                                        Toggle(isOn: Binding(
+                                            get: { appState.isSubregionSelected(subregion.id) },
+                                            set: { _ in appState.toggleSubregion(subregion, in: country) }
+                                        )) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(subregion.name) (\(subregion.colos.map(\.code).joined(separator: ", ")))")
+                                                    .font(.callout)
+                                                Text(subregion.colos.map(\.chineseName).joined(separator: "、"))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .toggleStyle(.checkbox)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    TextField(
+                        "补充自定义机房三字码（可选，逗号分隔如 SJC,NRT）",
+                        text: $appState.coloFilterText
+                    )
+
+                    let allowedCount = appState.config.effectiveAllowedColos.count
+                    VStack(alignment: .leading, spacing: 3) {
+                        if allowedCount > 0 {
+                            Text("已生效：\(appState.config.coloFilterSummary)（共 \(allowedCount) 个机房）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                        } else {
+                            Text("当前未选定具体机房（等同于不限）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.orange)
+                        }
+                        Text("阶段一将自动通过 HTTPing 预筛选目标机房，避免无效下载测速。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                } else {
+                    Text("当前不限制机房地区，阶段一将保留所有通过延迟筛选的 Cloudflare 节点。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)

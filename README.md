@@ -9,6 +9,9 @@
   - 无需 `sudo` 提权，无需修改任何代理客户端的分流规则或关闭代理。
 - **测速前 `/cdn-cgi/trace` 防代理污染预检**
   - 每轮测速前通过绑定直连网卡的探测通道请求 `/cdn-cgi/trace`，校验真实出口链路与直连状态，防止在代理未绕过或网络异常时污染优选池。
+- **两级国家/地区机房筛选与阶段一预筛选**
+  - 内置常见国家与细分区域 Cloudflare 机房三字码及中文城市映射（如 `LAX · 洛杉矶`、`NRT · 东京成田`），支持在设置中按国家 → 细分区域多选，并可补充自定义三字码。
+  - 默认预置「美国西部」（洛杉矶 VPS 推荐），开启地区筛选后阶段一将自动通过 HTTPing 预筛选目标机房，提前淘汰非目标区域节点，避免无效的阶段二下载测速。
 - **两阶段流水线测速引擎**
   - **阶段一（并发延迟筛选）**：高并发 TCPing / HTTPing 探测，快速筛出低延迟、低丢包候选节点。
   - **阶段二（严格串行下载测速）**：逐个节点独占带宽测试真实下载吞吐，支持**同 IP 重定向跟随**（保持目标 IP 不变）并自动解析 `CF-Ray` 响应头识别数据中心（Colo）。
@@ -29,7 +32,7 @@
 
 ## 下载与运行
 
-1. 前往 [Releases](https://github.com/MCGAgain/CfstForMac/releases) 下载 `CFSpeedPool-v1.1.0-arm64.zip` 并解压得到 `CFSpeedPool.app`。
+1. 前往 [Releases](https://github.com/MCGAgain/CfstForMac/releases) 下载 `CFSpeedPool-v1.2.0-arm64.zip` 并解压得到 `CFSpeedPool.app`。
 2. 将 `CFSpeedPool.app` 拖入 `/Applications`（或任意目录）。
 3. 本应用采用 **Ad-hoc 签名**（未经过 Apple Developer 公证）。首次打开前，如遇到 macOS Gatekeeper 提示“无法验证开发者”或“已损坏”，请在终端执行以下命令移除隔离属性后再打开：
 

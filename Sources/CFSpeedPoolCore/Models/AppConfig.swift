@@ -10,6 +10,11 @@ public enum SpeedReferenceMode: String, Codable, Sendable, CaseIterable, Hashabl
     case manual
 }
 
+public enum ColoFilterMode: String, Codable, Sendable, CaseIterable, Hashable {
+    case any
+    case byRegion
+}
+
 public struct AppConfig: Codable, Sendable, Equatable {
     public var configVersion: Int
     public var selectedInterfaceName: String?
@@ -36,6 +41,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var staleHours: Double
     public var reverifyBatchSize: Int
     public var roundCooldownSec: Int
+    public var coloFilterMode: ColoFilterMode
+    public var selectedCountries: [String]
+    public var selectedSubregions: [String]
     public var coloFilter: [String]
     public var lanShareEnabled: Bool
     public var lanSharePort: UInt16
@@ -43,7 +51,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var lanAutoSyncAfterRound: Bool
 
     public init(
-        configVersion: Int = 2,
+        configVersion: Int = 3,
         selectedInterfaceName: String? = nil,
         expectedCountryCode: String = "CN",
         checkDirectBeforeTest: Bool = true,
@@ -68,6 +76,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         staleHours: Double = 2.0,
         reverifyBatchSize: Int = 10,
         roundCooldownSec: Int = 120,
+        coloFilterMode: ColoFilterMode = .byRegion,
+        selectedCountries: [String] = ["US"],
+        selectedSubregions: [String] = ["us-west"],
         coloFilter: [String] = [],
         lanShareEnabled: Bool = false,
         lanSharePort: UInt16 = 18080,
@@ -99,6 +110,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.staleHours = staleHours
         self.reverifyBatchSize = reverifyBatchSize
         self.roundCooldownSec = roundCooldownSec
+        self.coloFilterMode = coloFilterMode
+        self.selectedCountries = selectedCountries
+        self.selectedSubregions = selectedSubregions
         self.coloFilter = coloFilter
         self.lanShareEnabled = lanShareEnabled
         self.lanSharePort = lanSharePort
@@ -136,6 +150,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.staleHours = try container.decodeIfPresent(Double.self, forKey: .staleHours) ?? defaults.staleHours
         self.reverifyBatchSize = try container.decodeIfPresent(Int.self, forKey: .reverifyBatchSize) ?? defaults.reverifyBatchSize
         self.roundCooldownSec = try container.decodeIfPresent(Int.self, forKey: .roundCooldownSec) ?? defaults.roundCooldownSec
+        self.coloFilterMode = try container.decodeIfPresent(ColoFilterMode.self, forKey: .coloFilterMode) ?? defaults.coloFilterMode
+        self.selectedCountries = try container.decodeIfPresent([String].self, forKey: .selectedCountries) ?? defaults.selectedCountries
+        self.selectedSubregions = try container.decodeIfPresent([String].self, forKey: .selectedSubregions) ?? defaults.selectedSubregions
         self.coloFilter = try container.decodeIfPresent([String].self, forKey: .coloFilter) ?? defaults.coloFilter
         self.lanShareEnabled = try container.decodeIfPresent(Bool.self, forKey: .lanShareEnabled) ?? defaults.lanShareEnabled
         self.lanSharePort = try container.decodeIfPresent(UInt16.self, forKey: .lanSharePort) ?? defaults.lanSharePort
@@ -160,6 +177,40 @@ public struct AppConfig: Codable, Sendable, Equatable {
             }
             self.configVersion = 2
         }
+
+        if decodedVersion < 3 {
+            let hasCustomColos = self.coloFilter.contains {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if hasCustomColos {
+                self.coloFilterMode = .byRegion
+                self.selectedCountries = []
+                self.selectedSubregions = []
+            } else {
+                self.coloFilterMode = .byRegion
+                self.selectedCountries = ["US"]
+                self.selectedSubregions = ["us-west"]
+            }
+            self.configVersion = 3
+        }
+    }
+
+    public var effectiveAllowedColos: Set<String> {
+        ColoDirectory.resolveAllowedColos(
+            mode: coloFilterMode,
+            selectedCountries: selectedCountries,
+            selectedSubregions: selectedSubregions,
+            customColos: coloFilter
+        )
+    }
+
+    public var coloFilterSummary: String {
+        ColoDirectory.summaryText(
+            mode: coloFilterMode,
+            selectedCountries: selectedCountries,
+            selectedSubregions: selectedSubregions,
+            customColos: coloFilter
+        )
     }
 
     public static var defaultDirectoryURL: URL {

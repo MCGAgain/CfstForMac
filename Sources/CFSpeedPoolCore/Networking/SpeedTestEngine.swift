@@ -26,6 +26,7 @@ public actor SpeedTestEngine {
         let timeoutMs = max(100, config.pingTimeoutMs)
         let port = config.port
         let mode = config.testMode
+        let allowedColos = config.effectiveAllowedColos
 
         var results: [ProbeResult] = []
         results.reserveCapacity(total)
@@ -46,6 +47,7 @@ public actor SpeedTestEngine {
                         testURL: testURL,
                         pingCount: pingCount,
                         timeoutMs: timeoutMs,
+                        allowedColos: allowedColos,
                         interface: interface,
                         client: client
                     )
@@ -68,6 +70,7 @@ public actor SpeedTestEngine {
                             testURL: testURL,
                             pingCount: pingCount,
                             timeoutMs: timeoutMs,
+                            allowedColos: allowedColos,
                             interface: interface,
                             client: client
                         )
@@ -78,6 +81,11 @@ public actor SpeedTestEngine {
 
         let filtered = results.filter { result in
             guard result.isSuccess else { return false }
+            if !allowedColos.isEmpty {
+                guard let colo = result.colo?.uppercased(), allowedColos.contains(colo) else {
+                    return false
+                }
+            }
             guard result.lossRate <= config.maxLossRate else { return false }
             guard result.avgLatencyMs <= config.maxLatencyMs else { return false }
             guard result.avgLatencyMs >= config.minLatencyMs else { return false }
@@ -110,11 +118,7 @@ public actor SpeedTestEngine {
             return []
         }
 
-        let allowedColos = Set(
-            config.coloFilter
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
-                .filter { !$0.isEmpty }
-        )
+        let allowedColos = config.effectiveAllowedColos
 
         var results: [DownloadResult] = []
         results.reserveCapacity(candidates.count)
@@ -165,6 +169,8 @@ public actor SpeedTestEngine {
     ) async -> DownloadResult? {
         guard let testURL = URL(string: config.testURL) else { return nil }
 
+        let allowedColos = config.effectiveAllowedColos
+
         let probe = await Self.probeSingleIP(
             ip: ip,
             port: port,
@@ -172,12 +178,18 @@ public actor SpeedTestEngine {
             testURL: testURL,
             pingCount: max(1, config.pingCount),
             timeoutMs: max(100, config.pingTimeoutMs),
+            allowedColos: allowedColos,
             interface: interface,
             client: client
         )
 
         guard probe.isSuccess, probe.lossRate <= max(config.maxLossRate, 0.5) else {
             return nil
+        }
+        if !allowedColos.isEmpty {
+            guard let colo = probe.colo?.uppercased(), allowedColos.contains(colo) else {
+                return nil
+            }
         }
 
         do {
@@ -195,6 +207,9 @@ public actor SpeedTestEngine {
                 interface: interface
             )
             guard download.bytesReceived > 0 else { return nil }
+            if !allowedColos.isEmpty {
+                guard allowedColos.contains(download.colo.uppercased()) else { return nil }
+            }
             return download
         } catch {
             return nil
@@ -203,6 +218,8 @@ public actor SpeedTestEngine {
 
     // MARK: - Private Probe Helper
 
+    private static let fallbackColoProbeURL = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
+
     private static func probeSingleIP(
         ip: String,
         port: Int,
@@ -210,15 +227,107 @@ public actor SpeedTestEngine {
         testURL: URL?,
         pingCount: Int,
         timeoutMs: Int,
+        allowedColos: Set<String>,
         interface: NWInterface,
         client: BoundNetworkClient
     ) async -> ProbeResult {
         var latencies: [Double] = []
         latencies.reserveCapacity(pingCount)
         var detectedColo: String?
+        var sentCount = 0
+
+        if !allowedColos.isEmpty {
+            // Stage 1 colo pre-filtering: probe CF-Ray on the first request and early-exit on mismatch.
+            if !Task.isCancelled {
+                sentCount = 1
+                let coloURL = testURL ?? fallbackColoProbeURL
+                do {
+                    let res = try await client.httpHeadProbe(
+                        ip: ip,
+                        port: port,
+                        url: coloURL,
+                        timeoutMs: timeoutMs,
+                        interface: interface
+                    )
+                    latencies.append(res.latencyMs)
+                    detectedColo = res.colo?.uppercased()
+                } catch {
+                    // First probe failed -> detectedColo remains nil -> early-exit
+                }
+            }
+
+            guard let colo = detectedColo, allowedColos.contains(colo) else {
+                let avgMs: Double = latencies.isEmpty
+                    ? Double.infinity
+                    : latencies.reduce(0.0, +) / Double(latencies.count)
+                return ProbeResult(
+                    ip: ip,
+                    port: port,
+                    sent: sentCount,
+                    received: latencies.count,
+                    avgLatencyMs: avgMs,
+                    colo: detectedColo
+                )
+            }
+
+            // Colo matched: run remaining pingCount - 1 probes using configured mode.
+            if pingCount > 1 {
+                for _ in 1..<pingCount {
+                    if Task.isCancelled { break }
+                    sentCount += 1
+                    do {
+                        switch mode {
+                        case .tcping:
+                            let ms = try await client.tcpPing(
+                                ip: ip,
+                                port: port,
+                                timeoutMs: timeoutMs,
+                                interface: interface
+                            )
+                            latencies.append(ms)
+                        case .httping:
+                            if let url = testURL {
+                                let res = try await client.httpHeadProbe(
+                                    ip: ip,
+                                    port: port,
+                                    url: url,
+                                    timeoutMs: timeoutMs,
+                                    interface: interface
+                                )
+                                latencies.append(res.latencyMs)
+                            } else {
+                                let ms = try await client.tcpPing(
+                                    ip: ip,
+                                    port: port,
+                                    timeoutMs: timeoutMs,
+                                    interface: interface
+                                )
+                                latencies.append(ms)
+                            }
+                        }
+                    } catch {
+                        // Probe failed / timed out -> counted as packet loss
+                    }
+                }
+            }
+
+            let avgMs: Double = latencies.isEmpty
+                ? Double.infinity
+                : latencies.reduce(0.0, +) / Double(latencies.count)
+
+            return ProbeResult(
+                ip: ip,
+                port: port,
+                sent: sentCount,
+                received: latencies.count,
+                avgLatencyMs: avgMs,
+                colo: detectedColo
+            )
+        }
 
         for _ in 0..<pingCount {
             if Task.isCancelled { break }
+            sentCount += 1
             do {
                 switch mode {
                 case .tcping:
@@ -264,7 +373,7 @@ public actor SpeedTestEngine {
         return ProbeResult(
             ip: ip,
             port: port,
-            sent: pingCount,
+            sent: sentCount,
             received: latencies.count,
             avgLatencyMs: avgMs,
             colo: detectedColo

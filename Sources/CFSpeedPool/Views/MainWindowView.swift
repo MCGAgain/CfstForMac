@@ -45,7 +45,7 @@ struct MainWindowView: View {
         .searchable(
             text: $appState.searchText,
             placement: .toolbar,
-            prompt: "搜索 IP 或机房码"
+            prompt: "搜索 IP、机房码或城市"
         )
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -186,11 +186,12 @@ struct MainWindowView: View {
                 .width(min: 65, ideal: 76)
 
                 TableColumn("机房", value: \.colo) { entry in
-                    Text(entry.colo)
-                        .font(.callout.monospaced())
+                    Text(ColoDirectory.displayLabel(for: entry.colo))
+                        .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .width(min: 58, ideal: 68)
+                .width(min: 90, ideal: 115)
 
                 TableColumn("测速次数", value: \.testCount) { entry in
                     Text("\(entry.testCount)")
@@ -392,6 +393,10 @@ private struct BottomStatusBarView: View {
 
             Text("已完成轮次：\(appState.progress.roundNumber)")
                 .monospacedDigit()
+
+            Label("地区筛选: \(appState.config.coloFilterSummary)", systemImage: "globe")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
             if case let .coolingDown(remaining) = appState.progress.phase {
                 Text("下一轮倒计时：\(remaining)s")

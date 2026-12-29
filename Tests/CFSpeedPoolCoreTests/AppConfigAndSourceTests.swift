@@ -14,7 +14,11 @@ struct AppConfigAndSourceTests {
         // Missing file returns default config
         let defaultLoaded = try AppConfig.load(from: configURL)
         #expect(defaultLoaded == AppConfig())
-        #expect(defaultLoaded.configVersion == 2)
+        #expect(defaultLoaded.configVersion == 3)
+        #expect(defaultLoaded.coloFilterMode == .byRegion)
+        #expect(defaultLoaded.selectedCountries == ["US"])
+        #expect(defaultLoaded.selectedSubregions == ["us-west"])
+        #expect(defaultLoaded.coloFilter == [])
         #expect(defaultLoaded.expectedCountryCode == "CN")
         #expect(defaultLoaded.concurrency == 80)
         #expect(defaultLoaded.maxSamplePerRound == 500)
@@ -52,13 +56,16 @@ struct AppConfigAndSourceTests {
     @Test func appConfigDecodesPartialJSONWithDefaults() throws {
         let json = #"{"poolCapacity": 25, "expectedCountryCode": "US"}"#
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
-        #expect(decoded.configVersion == 2)
+        #expect(decoded.configVersion == 3)
         #expect(decoded.poolCapacity == 25)
         #expect(decoded.expectedCountryCode == "US")
         #expect(decoded.port == 443)
         #expect(decoded.speedWeight == 0.65)
         #expect(decoded.maxLatencyMs == 1000.0)
         #expect(decoded.maxLossRate == 0.25)
+        #expect(decoded.coloFilterMode == .byRegion)
+        #expect(decoded.selectedCountries == ["US"])
+        #expect(decoded.selectedSubregions == ["us-west"])
         #expect(decoded.lanSyncPeers == [])
         #expect(decoded.lanAutoSyncAfterRound == false)
     }
@@ -75,14 +82,17 @@ struct AppConfigAndSourceTests {
         }
         """
         let migrated = try JSONDecoder().decode(AppConfig.self, from: Data(v1DefaultsJSON.utf8))
-        #expect(migrated.configVersion == 2)
+        #expect(migrated.configVersion == 3)
         #expect(migrated.concurrency == 80)
         #expect(migrated.maxSamplePerRound == 500)
         #expect(migrated.downloadDurationSec == 10.0)
         #expect(migrated.maxLatencyMs == 1000.0)
         #expect(migrated.maxLossRate == 0.25)
+        #expect(migrated.coloFilterMode == .byRegion)
+        #expect(migrated.selectedCountries == ["US"])
+        #expect(migrated.selectedSubregions == ["us-west"])
 
-        // Legacy v1 JSON with custom user values -> preserved untouched, version bumped to 2
+        // Legacy v1 JSON with custom user values -> preserved untouched, version bumped to 3
         let v1CustomJSON = """
         {
             "concurrency": 100,
@@ -93,14 +103,14 @@ struct AppConfigAndSourceTests {
         }
         """
         let preserved = try JSONDecoder().decode(AppConfig.self, from: Data(v1CustomJSON.utf8))
-        #expect(preserved.configVersion == 2)
+        #expect(preserved.configVersion == 3)
         #expect(preserved.concurrency == 100)
         #expect(preserved.maxSamplePerRound == 400)
         #expect(preserved.downloadDurationSec == 6.0)
         #expect(preserved.maxLatencyMs == 180.0)
         #expect(preserved.maxLossRate == 0.1)
 
-        // Explicit v2 JSON with values that happen to match old v1 defaults -> NOT migrated
+        // Explicit v2 JSON with values that happen to match old v1 defaults -> NOT migrated for v1->v2, bumped to v3 for colo
         let v2ExplicitJSON = """
         {
             "configVersion": 2,
@@ -112,12 +122,15 @@ struct AppConfigAndSourceTests {
         }
         """
         let v2Decoded = try JSONDecoder().decode(AppConfig.self, from: Data(v2ExplicitJSON.utf8))
-        #expect(v2Decoded.configVersion == 2)
+        #expect(v2Decoded.configVersion == 3)
         #expect(v2Decoded.concurrency == 150)
         #expect(v2Decoded.maxSamplePerRound == 300)
         #expect(v2Decoded.downloadDurationSec == 8.0)
         #expect(v2Decoded.maxLatencyMs == 250.0)
         #expect(v2Decoded.maxLossRate == 0.0)
+        #expect(v2Decoded.coloFilterMode == .byRegion)
+        #expect(v2Decoded.selectedCountries == ["US"])
+        #expect(v2Decoded.selectedSubregions == ["us-west"])
     }
 
     @Test func ipSourceManagerLoadsBundledDefaultsAndMergesCustomAndFile() throws {

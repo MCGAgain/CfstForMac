@@ -92,6 +92,7 @@ final class AppState {
             filtered = entries.filter { entry in
                 entry.ip.lowercased().contains(query)
                     || entry.colo.lowercased().contains(query)
+                    || ColoDirectory.displayLabel(for: entry.colo).lowercased().contains(query)
             }
         }
         return filtered.sorted(using: sortOrder)
@@ -116,6 +117,68 @@ final class AppState {
             config.coloFilter = Array(NSOrderedSet(array: parsed)) as? [String] ?? parsed
             applyConfigChange()
         }
+    }
+
+    func isCountrySelected(_ countryCode: String) -> Bool {
+        let normalized = countryCode.uppercased()
+        return config.selectedCountries.contains { $0.uppercased() == normalized }
+    }
+
+    func isSubregionSelected(_ subregionID: String) -> Bool {
+        let normalized = subregionID.lowercased()
+        return config.selectedSubregions.contains { $0.lowercased() == normalized }
+    }
+
+    func toggleCountry(_ country: ColoCountry) {
+        let code = country.code.uppercased()
+        let countrySubregionIDs = Set(country.subregions.map { $0.id.lowercased() })
+
+        if isCountrySelected(code) {
+            config.selectedCountries.removeAll { $0.uppercased() == code }
+            config.selectedSubregions.removeAll { countrySubregionIDs.contains($0.lowercased()) }
+        } else {
+            let wasEmpty = config.selectedCountries.isEmpty && config.selectedSubregions.isEmpty
+            config.selectedCountries.append(code)
+
+            if code == "US" && wasEmpty {
+                if !isSubregionSelected("us-west") {
+                    config.selectedSubregions.append("us-west")
+                }
+            } else {
+                for subregion in country.subregions where !isSubregionSelected(subregion.id) {
+                    config.selectedSubregions.append(subregion.id)
+                }
+            }
+        }
+        applyConfigChange()
+    }
+
+    func toggleSubregion(_ subregion: ColoSubregion, in country: ColoCountry) {
+        let subID = subregion.id.lowercased()
+        let code = country.code.uppercased()
+
+        if isSubregionSelected(subID) {
+            config.selectedSubregions.removeAll { $0.lowercased() == subID }
+            let remainingForCountry = country.subregions.contains { isSubregionSelected($0.id) }
+            if !remainingForCountry {
+                config.selectedCountries.removeAll { $0.uppercased() == code }
+            }
+        } else {
+            if !isCountrySelected(code) {
+                config.selectedCountries.append(code)
+            }
+            config.selectedSubregions.append(subregion.id)
+        }
+        applyConfigChange()
+    }
+
+    func resetColoFilterToUSWest() {
+        config.coloFilterMode = .byRegion
+        config.selectedCountries = ["US"]
+        config.selectedSubregions = ["us-west"]
+        config.coloFilter = []
+        applyConfigChange()
+        showToast("已重置为美国西部（洛杉矶 VPS 默认）")
     }
 
     // MARK: - Bootstrap
