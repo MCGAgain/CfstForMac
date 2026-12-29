@@ -341,7 +341,7 @@ private struct NetworkSettingsTab: View {
                                 .textFieldStyle(.roundedBorder)
                                 .onChange(of: appState.config.xrayBinaryPath) { _, _ in
                                     appState.applyConfigChange()
-                                    appState.refreshXrayBinaryStatus()
+                                    appState.refreshXrayBinaryStatus(debounceMs: 250)
                                 }
 
                             Button("选择…") {

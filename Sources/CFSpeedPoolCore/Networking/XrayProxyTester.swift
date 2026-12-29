@@ -80,28 +80,20 @@ public struct XrayProxyTester: Sendable {
         ]
     }
 
-    public static func resolveXrayBinary(customPath: String? = nil) -> XrayBinaryInfo? {
+    public static func resolveXrayBinaryPath(customPath: String? = nil) -> (path: String, isAutoDetected: Bool)? {
         let fm = FileManager.default
         if let rawCustom = customPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawCustom.isEmpty {
             let expanded = (rawCustom as NSString).expandingTildeInPath
             if fm.isExecutableFile(atPath: expanded) {
-                return XrayBinaryInfo(
-                    path: expanded,
-                    version: detectXrayVersion(atPath: expanded),
-                    isAutoDetected: false
-                )
+                return (path: expanded, isAutoDetected: false)
             }
             return nil
         }
 
         for candidate in defaultSearchPaths() {
             if fm.isExecutableFile(atPath: candidate) {
-                return XrayBinaryInfo(
-                    path: candidate,
-                    version: detectXrayVersion(atPath: candidate),
-                    isAutoDetected: true
-                )
+                return (path: candidate, isAutoDetected: true)
             }
         }
 
@@ -109,11 +101,7 @@ public struct XrayProxyTester: Sendable {
             for dir in pathEnv.split(separator: ":") {
                 let candidate = "\(dir)/xray"
                 if fm.isExecutableFile(atPath: candidate) {
-                    return XrayBinaryInfo(
-                        path: candidate,
-                        version: detectXrayVersion(atPath: candidate),
-                        isAutoDetected: true
-                    )
+                    return (path: candidate, isAutoDetected: true)
                 }
             }
         }
@@ -121,29 +109,101 @@ public struct XrayProxyTester: Sendable {
         return nil
     }
 
-    public static func detectXrayVersion(atPath path: String) -> String? {
+    public static func resolveXrayBinary(
+        customPath: String? = nil,
+        includeVersion: Bool = true
+    ) -> XrayBinaryInfo? {
+        guard let found = resolveXrayBinaryPath(customPath: customPath) else {
+            return nil
+        }
+        return XrayBinaryInfo(
+            path: found.path,
+            version: includeVersion ? detectXrayVersion(atPath: found.path) : nil,
+            isAutoDetected: found.isAutoDetected
+        )
+    }
+
+    public static func resolveXrayBinaryAsync(customPath: String? = nil) async -> XrayBinaryInfo? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: resolveXrayBinary(customPath: customPath, includeVersion: true))
+            }
+        }
+    }
+
+    public static func detectXrayVersion(atPath path: String, timeoutSec: Double = 2.0) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["version"]
         let outPipe = Pipe()
+        let errPipe = Pipe()
         process.standardOutput = outPipe
-        process.standardError = Pipe()
+        process.standardError = errPipe
+
+        let collector = BoundedPipeCollector(maxBytes: 4096)
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                collector.append(chunk)
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            }
+        }
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exited.signal()
+        }
 
         do {
             try process.run()
-            process.waitUntilExit()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            guard let text = String(data: data, encoding: .utf8) else { return nil }
-            let firstLine = text.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let firstLine, !firstLine.isEmpty else { return nil }
-            // e.g. "Xray 26.11.9 (Xray, Penetrates Everything.) ..." -> "Xray 26.11.9"
-            if let parenIdx = firstLine.firstIndex(of: "(") {
-                return firstLine[..<parenIdx].trimmingCharacters(in: .whitespaces)
-            }
-            return firstLine
         } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
             return nil
         }
+
+        let waitResult = exited.wait(timeout: .now() + max(0.5, timeoutSec))
+        if waitResult == .timedOut {
+            let pid = process.processIdentifier
+            if process.isRunning {
+                process.terminate()
+                if exited.wait(timeout: .now() + 0.3) == .timedOut, pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            return nil
+        }
+
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
+        if let tail = try? outPipe.fileHandleForReading.readToEnd(), !tail.isEmpty {
+            collector.append(tail)
+        }
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+
+        guard process.terminationStatus == 0,
+              let text = String(data: collector.snapshot(), encoding: .utf8) else {
+            return nil
+        }
+        let firstLine = text.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let firstLine, !firstLine.isEmpty else { return nil }
+        // e.g. "Xray 26.11.9 (Xray, Penetrates Everything.) ..." -> "Xray 26.11.9"
+        if let parenIdx = firstLine.firstIndex(of: "(") {
+            return firstLine[..<parenIdx].trimmingCharacters(in: .whitespaces)
+        }
+        return firstLine
     }
 
     // MARK: - Ephemeral Port Helper
@@ -218,46 +278,15 @@ public struct XrayProxyTester: Sendable {
         let relayPort = try await relay.start()
         defer { relay.stop() }
 
-        let localHTTPPort = try Self.allocateLoopbackPort()
-        let configData = try vlessConfig.buildXrayConfigJSON(
-            localHTTPPort: localHTTPPort,
+        let (process, localHTTPPort, stdoutPipe, stderrPipe) = try await launchXrayWithRetry(
+            vlessConfig: vlessConfig,
+            xrayBinaryPath: xrayBinaryPath,
             relayPort: relayPort
         )
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: xrayBinaryPath)
-        process.arguments = ["run", "-c", "stdin:"]
-
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardInput = stdinPipe
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        do {
-            try process.run()
-        } catch {
-            throw XrayProxyError.xrayLaunchFailed(error.localizedDescription)
-        }
-
         defer {
-            if process.isRunning {
-                process.terminate()
-            }
-            DispatchQueue.global(qos: .utility).async {
-                process.waitUntilExit()
-                try? stdoutPipe.fileHandleForReading.close()
-                try? stderrPipe.fileHandleForReading.close()
-            }
+            Self.terminateProcessSafely(process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
         }
-
-        // Write Xray JSON config via stdin (zero temp files, zero UUID in process args)
-        stdinPipe.fileHandleForWriting.write(configData)
-        try? stdinPipe.fileHandleForWriting.close()
-
-        // Wait until xray's local HTTP inbound starts accepting TCP connections
-        try await waitForLoopbackPortReady(port: localHTTPPort, process: process, stderrPipe: stderrPipe, timeoutSec: 3.0)
 
         try Task.checkCancellation()
 
@@ -289,19 +318,142 @@ public struct XrayProxyTester: Sendable {
 
     // MARK: - Private Helpers
 
+    private func launchXrayWithRetry(
+        vlessConfig: VLESSConfig,
+        xrayBinaryPath: String,
+        relayPort: UInt16
+    ) async throws -> (Process, UInt16, Pipe, Pipe) {
+        var lastError: Error = XrayProxyError.portAllocationFailed
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            let localHTTPPort = try Self.allocateLoopbackPort()
+            let configData = try vlessConfig.buildXrayConfigJSON(
+                localHTTPPort: localHTTPPort,
+                relayPort: relayPort
+            )
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: xrayBinaryPath)
+            process.arguments = ["run", "-c", "stdin:"]
+
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardInput = stdinPipe
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            // Continuously drain stdout/stderr into bounded buffers so xray can never deadlock on a full pipe.
+            let outputCollector = BoundedPipeCollector(maxBytes: 8192)
+            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    outputCollector.append(chunk)
+                }
+            }
+            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    outputCollector.append(chunk)
+                }
+            }
+
+            do {
+                try process.run()
+            } catch {
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                try? stdinPipe.fileHandleForWriting.close()
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForReading.close()
+                throw XrayProxyError.xrayLaunchFailed(error.localizedDescription)
+            }
+
+            // Write Xray JSON config via stdin using Swift-throwing API (never raises Obj-C NSException on SIGPIPE).
+            do {
+                try stdinPipe.fileHandleForWriting.write(contentsOf: configData)
+                try stdinPipe.fileHandleForWriting.close()
+            } catch {
+                try? stdinPipe.fileHandleForWriting.close()
+                Self.terminateProcessSafely(process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
+                let captured = outputCollector.snapshotString()
+                let detail = captured.isEmpty ? error.localizedDescription : captured
+                throw XrayProxyError.xrayLaunchFailed(detail)
+            }
+
+            do {
+                try await waitForLoopbackPortReady(
+                    port: localHTTPPort,
+                    process: process,
+                    outputCollector: outputCollector,
+                    timeoutSec: 3.0
+                )
+                return (process, localHTTPPort, stdoutPipe, stderrPipe)
+            } catch {
+                Self.terminateProcessSafely(process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
+                lastError = error
+                let desc = "\(error)".lowercased()
+                let isPortCollision = desc.contains("address already in use") || desc.contains("bind:")
+                if attempt == 0 && isPortCollision {
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError
+    }
+
+    private static func terminateProcessSafely(
+        _ process: Process,
+        stdoutPipe: Pipe,
+        stderrPipe: Pipe
+    ) {
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+
+        let pid = process.processIdentifier
+        let exited = DispatchSemaphore(value: 0)
+        if process.isRunning {
+            let prevHandler = process.terminationHandler
+            process.terminationHandler = { proc in
+                prevHandler?(proc)
+                exited.signal()
+            }
+            process.terminate()
+        } else {
+            exited.signal()
+        }
+
+        DispatchQueue.global(qos: .utility).async {
+            if process.isRunning {
+                if exited.wait(timeout: .now() + 1.5) == .timedOut, process.isRunning, pid > 0 {
+                    kill(pid, SIGKILL)
+                    _ = exited.wait(timeout: .now() + 0.5)
+                }
+            }
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForReading.close()
+        }
+    }
+
     private func waitForLoopbackPortReady(
         port: UInt16,
         process: Process,
-        stderrPipe: Pipe,
+        outputCollector: BoundedPipeCollector,
         timeoutSec: Double
     ) async throws {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSec * 1_000_000_000.0)
         while DispatchTime.now().uptimeNanoseconds < deadline {
             try Task.checkCancellation()
             if !process.isRunning {
-                let errData = stderrPipe.fileHandleForReading.availableData
-                let errText = String(data: errData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "进程已提前退出 (\(process.terminationStatus))"
+                // Brief grace period for readabilityHandler to flush final bytes
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                let captured = outputCollector.snapshotString()
+                let errText = captured.isEmpty ? "进程已提前退出 (\(process.terminationStatus))" : captured
                 throw XrayProxyError.xrayStartTimeout(errText)
             }
             if isLoopbackPortListening(port: port) {
@@ -309,7 +461,9 @@ public struct XrayProxyTester: Sendable {
             }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        throw XrayProxyError.xrayStartTimeout("本地端口 127.0.0.1:\(port) 未在 \(Int(timeoutSec))s 内就绪")
+        let captured = outputCollector.snapshotString()
+        let suffix = captured.isEmpty ? "" : "（\(captured)）"
+        throw XrayProxyError.xrayStartTimeout("本地端口 127.0.0.1:\(port) 未在 \(Int(timeoutSec))s 内就绪\(suffix)")
     }
 
     private func isLoopbackPortListening(port: UInt16) -> Bool {
@@ -395,18 +549,30 @@ public struct XrayProxyTester: Sendable {
         }
     }
 
-    private func measureProxyDownload(
+    internal func measureProxyDownload(
         url: URL,
-        proxyPort: UInt16,
+        proxyPort: UInt16?,
         maxDurationSec: Double,
         maxBytes: Int64
     ) async throws -> (speedMBps: Double, bytesReceived: Int64, elapsedSeconds: Double) {
         let connectTimeout = min(8.0, max(4.0, maxDurationSec))
-        let cfg = Self.makeProxiedSessionConfiguration(
-            proxyPort: proxyPort,
-            requestTimeoutSec: connectTimeout,
-            resourceTimeoutSec: maxDurationSec + connectTimeout + 2.0
-        )
+        let cfg: URLSessionConfiguration
+        if let proxyPort {
+            cfg = Self.makeProxiedSessionConfiguration(
+                proxyPort: proxyPort,
+                requestTimeoutSec: connectTimeout,
+                resourceTimeoutSec: maxDurationSec + connectTimeout + 2.0
+            )
+        } else {
+            cfg = URLSessionConfiguration.ephemeral
+            cfg.urlCache = nil
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            cfg.httpCookieStorage = nil
+            cfg.httpShouldSetCookies = false
+            cfg.timeoutIntervalForRequest = connectTimeout
+            cfg.timeoutIntervalForResource = maxDurationSec + connectTimeout + 2.0
+            cfg.connectionProxyDictionary = [:]
+        }
 
         let delegate = CappedProxyDownloadDelegate(
             maxDurationSec: maxDurationSec,
@@ -428,13 +594,47 @@ public struct XrayProxyTester: Sendable {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.start(task: dataTask, session: session, continuation: continuation)
-                dataTask.resume()
+                if delegate.start(task: dataTask, session: session, continuation: continuation) {
+                    dataTask.resume()
+                }
             }
         } onCancel: {
             delegate.cancelExternal()
             session.invalidateAndCancel()
         }
+    }
+}
+
+/// Thread-safe bounded byte buffer for draining subprocess stdout/stderr pipes without deadlocking.
+private final class BoundedPipeCollector: @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    init(maxBytes: Int) {
+        self.maxBytes = max(256, maxBytes)
+    }
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        buffer.append(data)
+        if buffer.count > maxBytes {
+            buffer = Data(buffer.suffix(maxBytes))
+        }
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return buffer
+    }
+
+    func snapshotString() -> String {
+        let data = snapshot()
+        return (String(data: data, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -478,12 +678,20 @@ private final class CappedProxyDownloadDelegate: NSObject, URLSessionDataDelegat
         task: URLSessionDataTask,
         session: URLSession,
         continuation: CheckedContinuation<(speedMBps: Double, bytesReceived: Int64, elapsedSeconds: Double), Error>
-    ) {
+    ) -> Bool {
         lock.lock()
+        if externallyCancelled || finished {
+            finished = true
+            lock.unlock()
+            session.invalidateAndCancel()
+            continuation.resume(throwing: XrayProxyError.cancelled)
+            return false
+        }
         self.task = task
         self.session = session
         self.continuation = continuation
         lock.unlock()
+        return true
     }
 
     func cancelExternal() {

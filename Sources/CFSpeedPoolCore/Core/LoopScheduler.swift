@@ -50,6 +50,7 @@ public actor LoopScheduler {
     private var manualReverifyQueue: [String] = []
     private var manualReverifyTotal = 0
     private var manualReverifyCompleted = 0
+    private var autoReverifyQueue: [String] = []
     private var autoReverifyTotal = 0
     private var autoReverifyCompleted = 0
     private var onProgress: (@Sendable (TestProgressSnapshot) -> Void)?
@@ -91,7 +92,7 @@ public actor LoopScheduler {
     }
 
     public func isManualReverifyActive() -> Bool {
-        isManualReverifying
+        isManualReverifying || !manualReverifyQueue.isEmpty
     }
 
     public func updateConfig(_ newConfig: AppConfig) {
@@ -118,7 +119,7 @@ public actor LoopScheduler {
             } catch {
                 return "\(error)"
             }
-            guard XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath) != nil else {
+            guard XrayProxyTester.resolveXrayBinaryPath(customPath: config.xrayBinaryPath) != nil else {
                 return XrayProxyError.xrayBinaryNotFound.description
             }
             guard let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -184,9 +185,9 @@ public actor LoopScheduler {
         manualReverifyTask?.cancel()
         manualReverifyTask = nil
         clearManualReverifyQueue()
-        autoReverifyTotal = 0
-        autoReverifyCompleted = 0
+        clearAutoReverifyQueue()
         snapshot.isReverifyRound = false
+        snapshot.isManualReverify = false
         snapshot.reverifyRemainingCount = 0
         activityGuard.end()
         updatePhase(wasManual ? .idle : .paused)
@@ -203,14 +204,14 @@ public actor LoopScheduler {
         manualReverifyTask?.cancel()
         manualReverifyTask = nil
         clearManualReverifyQueue()
-        autoReverifyTotal = 0
-        autoReverifyCompleted = 0
+        clearAutoReverifyQueue()
         await taskToWait?.value
         await manualToWait?.value
         activityGuard.end()
         try? await poolStore.save()
         snapshot.rateLimitWarning = nil
         snapshot.isReverifyRound = false
+        snapshot.isManualReverify = false
         snapshot.reverifyRemainingCount = 0
         snapshot.statusNote = nil
         updatePhase(.idle)
@@ -230,10 +231,12 @@ public actor LoopScheduler {
         guard !allIPs.isEmpty else { return }
 
         if isRunning {
+            guard manualReverifyQueue.isEmpty else { return }
             manualReverifyQueue = allIPs
             manualReverifyTotal = allIPs.count
             manualReverifyCompleted = 0
             pendingImmediateReverify = true
+            snapshot.isManualReverify = true
             snapshot.reverifyRemainingCount = allIPs.count
             snapshot.statusNote = "已预约全池复测（共 \(allIPs.count) 个 IP，每批 \(max(1, config.reverifyBatchSize)) 个）"
             snapshot.updatedAt = Date()
@@ -261,6 +264,7 @@ public actor LoopScheduler {
         manualReverifyTask = nil
         clearManualReverifyQueue()
         snapshot.isReverifyRound = false
+        snapshot.isManualReverify = false
         snapshot.reverifyRemainingCount = 0
     }
 
@@ -271,12 +275,19 @@ public actor LoopScheduler {
         manualReverifyCompleted = 0
     }
 
+    private func clearAutoReverifyQueue() {
+        autoReverifyQueue.removeAll()
+        autoReverifyTotal = 0
+        autoReverifyCompleted = 0
+    }
+
     private func runStandaloneFullPoolReverify(initialIPs: [String], generation: UInt64) async {
         defer {
             if generation == loopGeneration {
                 isManualReverifying = false
                 manualReverifyTask = nil
                 snapshot.isReverifyRound = false
+                snapshot.isManualReverify = false
                 snapshot.reverifyRemainingCount = 0
                 activityGuard.end()
             }
@@ -323,6 +334,7 @@ public actor LoopScheduler {
         var completedCount = 0
 
         snapshot.isReverifyRound = true
+        snapshot.isManualReverify = true
         snapshot.reverifyRemainingCount = totalCount
         emitProgress()
 
@@ -346,20 +358,27 @@ public actor LoopScheduler {
                 snapshot.reverifyRemainingCount = max(0, totalCount - completedCount + 1)
                 updatePhase(.reverifying(currentIP: entry.ip, completed: completedCount, total: totalCount))
 
-                if let result = await engine.reverifySingle(
+                switch await engine.reverifySingleWithOutcome(
                     ip: entry.ip,
                     port: entry.port,
                     config: config,
                     interface: batchInterface
                 ) {
+                case .succeeded(let result):
                     if snapshot.rateLimitWarning != nil {
                         snapshot.rateLimitWarning = nil
                         snapshot.updatedAt = Date()
                         emitProgress()
                     }
                     try? await poolStore.merge([result], persist: true)
-                } else if !Task.isCancelled {
-                    try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+                case .ipFailed:
+                    if !Task.isCancelled {
+                        try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+                    }
+                case .environmentFailed(let msg):
+                    // Do not penalize/evict healthy pool IPs when Xray/config itself fails.
+                    updatePhase(.error(message: msg))
+                    return
                 }
             }
 
@@ -412,18 +431,24 @@ public actor LoopScheduler {
         let existing = await poolStore.entry(for: ip)
         let port = existing?.port ?? config.port
 
-        if let result = await engine.reverifySingle(
+        switch await engine.reverifySingleWithOutcome(
             ip: ip,
             port: port,
             config: config,
             interface: nwInterface
         ) {
+        case .succeeded(let result):
             try? await poolStore.merge([result], persist: true)
             return result
-        } else if !Task.isCancelled {
-            try? await poolStore.recordReverifyFailure(ip: ip, persist: true)
+        case .ipFailed:
+            if !Task.isCancelled {
+                try? await poolStore.recordReverifyFailure(ip: ip, persist: true)
+            }
             return nil
-        } else {
+        case .environmentFailed(let msg):
+            snapshot.rateLimitWarning = msg
+            snapshot.updatedAt = Date()
+            emitProgress()
             return nil
         }
     }
@@ -503,45 +528,70 @@ public actor LoopScheduler {
 
             let hasManualQueue = !manualReverifyQueue.isEmpty
             let isManualReverify = pendingImmediateReverify || hasManualQueue
-            if !isManualReverify {
-                snapshot.sessionRoundsCompleted += 1
+            let hasAutoQueue = !autoReverifyQueue.isEmpty
+            let shouldReverify: Bool
+            if isManualReverify || hasAutoQueue {
+                shouldReverify = true
+            } else {
+                shouldReverify = await shouldTriggerReverify(
+                    isManual: false,
+                    exploreRoundsSinceReverify: exploreRoundsSinceReverify
+                )
             }
-            let shouldReverify = await shouldTriggerReverify(
-                isManual: isManualReverify,
-                exploreRoundsSinceReverify: exploreRoundsSinceReverify
-            )
 
             if shouldReverify {
                 pendingImmediateReverify = false
                 snapshot.isReverifyRound = true
 
                 if !manualReverifyQueue.isEmpty {
-                    await runManualReverifyBatch(interface: roundInterface, generation: generation)
+                    snapshot.isManualReverify = true
+                    if let fatalErr = await runManualReverifyBatch(interface: roundInterface, generation: generation) {
+                        isRunning = false
+                        clearManualReverifyQueue()
+                        snapshot.isReverifyRound = false
+                        snapshot.isManualReverify = false
+                        snapshot.reverifyRemainingCount = 0
+                        if generation == loopGeneration {
+                            updatePhase(.error(message: fatalErr))
+                        }
+                        return
+                    }
                     if manualReverifyQueue.isEmpty {
                         exploreRoundsSinceReverify = 0
                         manualReverifyTotal = 0
                         manualReverifyCompleted = 0
+                        snapshot.isManualReverify = false
                         snapshot.reverifyRemainingCount = 0
                         snapshot.statusNote = "全池复测已完成"
                     }
                 } else {
-                    let remainingAfterBatch = await runAutoStaleReverifyBatch(interface: roundInterface, generation: generation)
-                    if remainingAfterBatch == 0 {
+                    snapshot.isManualReverify = false
+                    if let fatalErr = await runAutoStaleReverifyBatch(interface: roundInterface, generation: generation) {
+                        isRunning = false
+                        clearAutoReverifyQueue()
+                        snapshot.isReverifyRound = false
+                        snapshot.reverifyRemainingCount = 0
+                        if generation == loopGeneration {
+                            updatePhase(.error(message: fatalErr))
+                        }
+                        return
+                    }
+                    if autoReverifyQueue.isEmpty {
                         exploreRoundsSinceReverify = 0
                         autoReverifyTotal = 0
                         autoReverifyCompleted = 0
                         snapshot.reverifyRemainingCount = 0
                     } else {
-                        // Keep exploreRoundsSinceReverify at threshold so the next round after cooldown
-                        // continues draining the remaining stale entries batch by batch.
-                        snapshot.reverifyRemainingCount = remainingAfterBatch
+                        snapshot.reverifyRemainingCount = autoReverifyQueue.count
                     }
                 }
             } else {
                 snapshot.isReverifyRound = false
+                snapshot.isManualReverify = false
                 snapshot.reverifyRemainingCount = 0
                 await runExploreRound(interface: roundInterface, generation: generation)
                 exploreRoundsSinceReverify += 1
+                snapshot.sessionRoundsCompleted += 1
             }
 
             if Task.isCancelled || !isRunning || generation != loopGeneration { break }
@@ -559,12 +609,15 @@ public actor LoopScheduler {
             snapshot.lastRoundCompletedAt = Date()
             emitProgress()
 
-            // Auto-pause guardrail (protects VPS / CF quota when maxAutoRounds > 0)
+            // Auto-pause guardrail: only pauses after reaching maxAutoRounds explore rounds
+            // AND once any in-flight manual or auto reverify queue has completely drained.
             if config.maxAutoRounds > 0
                 && snapshot.sessionRoundsCompleted >= config.maxAutoRounds
-                && manualReverifyQueue.isEmpty {
+                && manualReverifyQueue.isEmpty
+                && autoReverifyQueue.isEmpty {
                 isRunning = false
                 snapshot.isReverifyRound = false
+                snapshot.isManualReverify = false
                 snapshot.reverifyRemainingCount = 0
                 snapshot.statusNote = "已达到自动暂停轮数上限（\(config.maxAutoRounds) 轮）"
                 updatePhase(.paused)
@@ -619,6 +672,9 @@ public actor LoopScheduler {
             interface: interface,
             onRateLimited: { [weak self] code in
                 Task { await self?.recordRateLimitWarning(statusCode: code, generation: generation) }
+            },
+            onProxyError: { [weak self] message in
+                Task { await self?.recordProxyWarning(message: message, generation: generation) }
             }
         ) { [weak self] currentIP, completed, total in
             Task { await self?.updatePhaseIfCurrent(.downloading(currentIP: currentIP, completed: completed, total: total), generation: generation) }
@@ -657,21 +713,30 @@ public actor LoopScheduler {
         return !stale.isEmpty
     }
 
-    /// Computes sequential reverify batches of size `batchSize` across all target entries.
-    internal static func splitIntoReverifyBatches<T>(_ items: [T], batchSize: Int) -> [[T]] {
-        let size = max(1, batchSize)
-        guard !items.isEmpty else { return [] }
-        var batches: [[T]] = []
-        var idx = 0
-        while idx < items.count {
-            let end = min(idx + size, items.count)
-            batches.append(Array(items[idx..<end]))
-            idx = end
+    /// Snapshots all stale IPs into `autoReverifyQueue` if it is currently empty, then pops one batch.
+    internal func popNextAutoReverifyBatch(now: Date = Date()) async -> [PoolEntry] {
+        if autoReverifyQueue.isEmpty {
+            let staleIPs = await poolStore.allEntriesOldestFirst(now: now, onlyOlderThanStaleHours: true).map(\.ip)
+            guard !staleIPs.isEmpty else { return [] }
+            autoReverifyQueue = staleIPs
+            autoReverifyTotal = staleIPs.count
+            autoReverifyCompleted = 0
         }
-        return batches
+        let batchSize = max(1, config.reverifyBatchSize)
+        let batchIPs = Array(autoReverifyQueue.prefix(batchSize))
+        autoReverifyQueue.removeFirst(min(batchSize, autoReverifyQueue.count))
+
+        let batchEntries = await poolStore.entries(forIPs: batchIPs)
+        let skippedRemoved = batchIPs.count - batchEntries.count
+        autoReverifyCompleted += skippedRemoved
+        return batchEntries
     }
 
-    private func runManualReverifyBatch(interface: NWInterface, generation: UInt64) async {
+    internal func autoReverifyQueueRemainingCount() -> Int {
+        autoReverifyQueue.count
+    }
+
+    private func runManualReverifyBatch(interface: NWInterface, generation: UInt64) async -> String? {
         let batchSize = max(1, config.reverifyBatchSize)
         let batchIPs = Array(manualReverifyQueue.prefix(batchSize))
         manualReverifyQueue.removeFirst(min(batchSize, manualReverifyQueue.count))
@@ -691,38 +756,39 @@ public actor LoopScheduler {
                 generation: generation
             )
 
-            if let result = await engine.reverifySingle(
+            switch await engine.reverifySingleWithOutcome(
                 ip: entry.ip,
                 port: entry.port,
                 config: config,
                 interface: interface
             ) {
+            case .succeeded(let result):
                 if snapshot.rateLimitWarning != nil {
                     snapshot.rateLimitWarning = nil
                     snapshot.updatedAt = Date()
                     emitProgress()
                 }
                 try? await poolStore.merge([result], persist: true)
-            } else if !Task.isCancelled {
-                try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+            case .ipFailed:
+                if !Task.isCancelled {
+                    try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+                }
+            case .environmentFailed(let msg):
+                return msg
             }
         }
 
         snapshot.reverifyRemainingCount = manualReverifyQueue.count
+        return nil
     }
 
-    private func runAutoStaleReverifyBatch(interface: NWInterface, generation: UInt64) async -> Int {
-        let allStale = await poolStore.allEntriesOldestFirst(onlyOlderThanStaleHours: true)
-        guard !allStale.isEmpty else { return 0 }
-
-        if autoReverifyTotal == 0 {
-            autoReverifyTotal = allStale.count
-            autoReverifyCompleted = 0
+    private func runAutoStaleReverifyBatch(interface: NWInterface, generation: UInt64) async -> String? {
+        let batchEntries = await popNextAutoReverifyBatch()
+        guard !batchEntries.isEmpty else {
+            return nil
         }
 
-        let batchSize = max(1, config.reverifyBatchSize)
-        let batchEntries = Array(allStale.prefix(batchSize))
-        let total = max(autoReverifyTotal, autoReverifyCompleted + allStale.count)
+        let total = max(autoReverifyTotal, autoReverifyCompleted + batchEntries.count + autoReverifyQueue.count)
 
         for entry in batchEntries {
             if Task.isCancelled || generation != loopGeneration || !isRunning { break }
@@ -733,28 +799,40 @@ public actor LoopScheduler {
                 generation: generation
             )
 
-            if let result = await engine.reverifySingle(
+            switch await engine.reverifySingleWithOutcome(
                 ip: entry.ip,
                 port: entry.port,
                 config: config,
                 interface: interface
             ) {
+            case .succeeded(let result):
                 if snapshot.rateLimitWarning != nil {
                     snapshot.rateLimitWarning = nil
                     snapshot.updatedAt = Date()
                     emitProgress()
                 }
                 try? await poolStore.merge([result], persist: true)
-            } else if !Task.isCancelled {
-                try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+            case .ipFailed:
+                if !Task.isCancelled {
+                    try? await poolStore.recordReverifyFailure(ip: entry.ip, persist: true)
+                }
+            case .environmentFailed(let msg):
+                return msg
             }
         }
 
-        let remaining = await poolStore.allEntriesOldestFirst(onlyOlderThanStaleHours: true).count
-        return remaining
+        snapshot.reverifyRemainingCount = autoReverifyQueue.count
+        return nil
     }
 
     // MARK: - Helpers
+
+    private func recordProxyWarning(message: String, generation: UInt64) {
+        guard generation == loopGeneration, isRunning else { return }
+        snapshot.rateLimitWarning = message
+        snapshot.updatedAt = Date()
+        emitProgress()
+    }
 
     private func recordRateLimitWarning(statusCode: Int, generation: UInt64) {
         guard generation == loopGeneration, isRunning else { return }

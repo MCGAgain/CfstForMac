@@ -320,7 +320,8 @@ struct MainWindowView: View {
             let verb = appState.config.benchmarkMode == .vlessProxy ? "VLESS 实测" : "下载测速"
             return "第 \(round) 轮 · \(verb) \(completed)/\(total) (\(ip))"
         case let .reverifying(ip, completed, total):
-            return "全池复测 \(completed)/\(total) (\(ip))"
+            let label = appState.progress.isManualReverify ? "全池复测" : "过期复测"
+            return "\(label) \(completed)/\(total) (\(ip))"
         case let .coolingDown(remaining):
             if appState.progress.isReverifyRound && appState.progress.reverifyRemainingCount > 0 {
                 return "复测批次完成 · 冷却 \(remaining)s（剩余 \(appState.progress.reverifyRemainingCount) 个）"

@@ -62,6 +62,15 @@ struct VLESSConfigTests {
         #expect(xhttp.mode == "auto")
     }
 
+    @Test("Parses VLESS URIs with unencoded spaces, brackets, CJK, and emoji in #remark")
+    func parseUnencodedRemark() throws {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&security=tls&path=%2Fws&sni=example.com#🇺🇸 美国洛杉矶 [CF] 01"
+        let cfg = try VLESSConfig.parse(uri)
+        #expect(cfg.remark == "🇺🇸 美国洛杉矶 [CF] 01")
+        #expect(cfg.sni == "example.com")
+        #expect(cfg.path == "/ws")
+    }
+
     @Test("Rejects empty, malformed, non-VLESS, and Reality URIs with clear errors")
     func parseErrors() {
         #expect(throws: VLESSParseError.emptyURI) {
@@ -152,32 +161,254 @@ struct PhysicalInterfaceTCPRelayTests {
         relay.stop()
         #expect(relay.listeningPort == 0)
     }
+
+    @Test("Preserves reverse traffic when client half-closes TCP write side")
+    func preservesResponseAfterClientHalfClose() async throws {
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let serverListener = try NWListener(using: params)
+        let serverQueue = DispatchQueue(label: "CFSpeedPool.HalfCloseTestServer")
+
+        let serverPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            final class Box: @unchecked Sendable {
+                var resumed = false
+            }
+            let box = Box()
+            serverListener.stateUpdateHandler = { state in
+                if case .ready = state, !box.resumed, let p = serverListener.port?.rawValue {
+                    box.resumed = true
+                    cont.resume(returning: p)
+                } else if case .failed(let err) = state, !box.resumed {
+                    box.resumed = true
+                    cont.resume(throwing: err)
+                }
+            }
+            serverListener.newConnectionHandler = { conn in
+                conn.start(queue: serverQueue)
+                // Read until client sends EOF (half-close), then reply with payload + FIN
+                @Sendable func readUntilEOF() {
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, isComplete, _ in
+                        if isComplete {
+                            let reply = Data("HALF_CLOSE_OK".utf8)
+                            serverQueue.asyncAfter(deadline: .now() + 0.05) {
+                                conn.send(
+                                    content: reply,
+                                    contentContext: .finalMessage,
+                                    isComplete: true,
+                                    completion: .contentProcessed { _ in }
+                                )
+                            }
+                        } else {
+                            readUntilEOF()
+                        }
+                    }
+                }
+                readUntilEOF()
+            }
+            serverListener.start(queue: serverQueue)
+        }
+        defer { serverListener.cancel() }
+
+        let relay = try PhysicalInterfaceTCPRelay(
+            targetIP: "127.0.0.1",
+            targetPort: Int(serverPort),
+            interface: nil,
+            connectTimeoutSeconds: 5
+        )
+        let relayPort = try await relay.start()
+        defer { relay.stop() }
+
+        let clientParams = NWParameters.tcp
+        clientParams.preferNoProxies = true
+        let clientConn = NWConnection(
+            to: .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: relayPort)!),
+            using: clientParams
+        )
+        let clientQueue = DispatchQueue(label: "CFSpeedPool.HalfCloseTestClient")
+
+        let received: Data = try await withCheckedThrowingContinuation { cont in
+            final class Box: @unchecked Sendable {
+                var resumed = false
+                var acc = Data()
+            }
+            let box = Box()
+
+            @Sendable func receiveAll() {
+                clientConn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, error in
+                    if let data { box.acc.append(data) }
+                    if isComplete || error != nil {
+                        if !box.resumed {
+                            box.resumed = true
+                            cont.resume(returning: box.acc)
+                        }
+                    } else {
+                        receiveAll()
+                    }
+                }
+            }
+
+            clientConn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    // Send request and immediately half-close client write side
+                    clientConn.send(
+                        content: Data("PING".utf8),
+                        contentContext: .finalMessage,
+                        isComplete: true,
+                        completion: .contentProcessed { _ in
+                            receiveAll()
+                        }
+                    )
+                case .failed(let err):
+                    if !box.resumed {
+                        box.resumed = true
+                        cont.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            clientConn.start(queue: clientQueue)
+        }
+        clientConn.cancel()
+
+        #expect(String(data: received, encoding: .utf8) == "HALF_CLOSE_OK")
+    }
+}
+
+@Suite("XrayProxyTester Cancellation, Caps & Failure Safety")
+struct XrayProxyTesterSafetyTests {
+    @Test("Pre-cancelled measureProxyDownload returns XrayProxyError.cancelled immediately without hanging")
+    func preCancelledDownloadDoesNotHang() async {
+        let tester = XrayProxyTester()
+        let url = URL(string: "http://127.0.0.1:1/never")!
+
+        let task = Task {
+            try await tester.measureProxyDownload(
+                url: url,
+                proxyPort: nil,
+                maxDurationSec: 5.0,
+                maxBytes: 1_048_576
+            )
+        }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("Expected cancellation error")
+        } catch let err as XrayProxyError {
+            #expect(err.description == XrayProxyError.cancelled.description)
+        } catch is CancellationError {
+            // Also acceptable
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test("measureProxyDownload stops immediately upon hitting maxBytes cap")
+    func downloadStopsAtByteCap() async throws {
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        let serverQueue = DispatchQueue(label: "CFSpeedPool.ByteCapTestServer")
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            final class Box: @unchecked Sendable { var done = false }
+            let box = Box()
+            listener.stateUpdateHandler = { state in
+                if case .ready = state, !box.done, let p = listener.port?.rawValue {
+                    box.done = true
+                    cont.resume(returning: p)
+                } else if case .failed(let err) = state, !box.done {
+                    box.done = true
+                    cont.resume(throwing: err)
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: serverQueue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                    let totalLen = 20 * 1_048_576 // 20 MB advertised
+                    let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLen)\r\nConnection: close\r\n\r\n".utf8)
+                    let chunk = Data(repeating: 0x41, count: 65_536)
+                    conn.send(content: header, completion: .contentProcessed { _ in
+                        @Sendable func sendLoop(_ remaining: Int) {
+                            guard remaining > 0 else { return }
+                            conn.send(content: chunk, completion: .contentProcessed { err in
+                                if err == nil {
+                                    sendLoop(remaining - chunk.count)
+                                }
+                            })
+                        }
+                        sendLoop(totalLen)
+                    })
+                }
+            }
+            listener.start(queue: serverQueue)
+        }
+        defer { listener.cancel() }
+
+        let tester = XrayProxyTester()
+        let url = URL(string: "http://127.0.0.1:\(port)/20mb.bin")!
+        let capBytes: Int64 = 512 * 1024 // 512 KB cap
+        let result = try await tester.measureProxyDownload(
+            url: url,
+            proxyPort: nil,
+            maxDurationSec: 5.0,
+            maxBytes: capBytes
+        )
+
+        #expect(result.bytesReceived >= capBytes)
+        // Must have stopped well short of the full 20 MB payload
+        #expect(result.bytesReceived < 4 * 1_048_576)
+        #expect(result.speedMBps > 0)
+    }
+
+    @Test("benchmarkCandidateIP throws catchable Swift error instead of crashing when binary exits immediately")
+    func brokenBinaryThrowsInsteadOfCrashing() async throws {
+        let tester = XrayProxyTester()
+        let vless = try VLESSConfig.parse("vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&security=tls")
+
+        do {
+            _ = try await tester.benchmarkCandidateIP(
+                ip: "127.0.0.1",
+                port: 443,
+                vlessConfig: vless,
+                xrayBinaryPath: "/usr/bin/false",
+                delayURL: URL(string: "http://www.gstatic.com/generate_204")!,
+                downloadURL: URL(string: "http://127.0.0.1:1/test")!,
+                maxDownloadDurationSec: 2.0,
+                maxDownloadMB: 1.0,
+                delayTimeoutSec: 2.0,
+                interface: nil
+            )
+            Issue.record("Expected XrayProxyError when binary exits immediately")
+        } catch is XrayProxyError {
+            // Expected clean Swift error (no Obj-C NSException crash on broken pipe)
+        }
+    }
 }
 
 @Suite("Full-Pool Batched Reverify & Prerequisites")
 struct FullPoolBatchedReverifyTests {
-    @Test("Splits 25 pool entries into [10, 10, 5] batches and drains all stale entries across batches")
+    @Test("LoopScheduler auto-reverify queue drains 25 stale entries in [10, 10, 5] batches even when staleHours == 0")
     func multiBatchStaleReverifyDrain() async throws {
-        let batches = LoopScheduler.splitIntoReverifyBatches(Array(1...25), batchSize: 10)
-        #expect(batches.count == 3)
-        #expect(batches[0].count == 10)
-        #expect(batches[1].count == 10)
-        #expect(batches[2].count == 5)
-
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CFSpeedPoolBatchReverify-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         var config = AppConfig()
         config.reverifyEveryNRounds = 3
-        config.staleHours = 2.0
+        config.staleHours = 0.0 // Regression test: staleHours == 0 must not infinite-loop!
         config.reverifyBatchSize = 10
 
         let store = IPPoolStore(fileURL: tempDir.appendingPathComponent("pool.json"), config: config)
         let scheduler = LoopScheduler(poolStore: store, config: config)
         let now = Date(timeIntervalSince1970: 1_700_050_000)
 
-        // Seed 25 stale IPs (3 hours old, staggered by 10s so oldest-first order is deterministic)
         let seed: [DownloadResult] = (1...25).map { idx in
             DownloadResult(
                 ip: "104.26.1.\(idx)",
@@ -191,43 +422,42 @@ struct FullPoolBatchedReverifyTests {
         }
         try await store.merge(seed, persist: false)
 
-        let allOldestFirst = await store.allEntriesOldestFirst(now: now, onlyOlderThanStaleHours: true)
-        #expect(allOldestFirst.count == 25)
-        #expect(allOldestFirst.first?.ip == "104.26.1.1")
-        #expect(allOldestFirst.last?.ip == "104.26.1.25")
+        // Batch 1: 10 entries, 15 remaining in snapshot queue
+        let b1 = await scheduler.popNextAutoReverifyBatch(now: now)
+        #expect(b1.count == 10)
+        #expect(b1.first?.ip == "104.26.1.1")
+        #expect(await scheduler.autoReverifyQueueRemainingCount() == 15)
 
-        // Batch 1 (10 IPs refreshed to `now`): 15 stale remain -> shouldTriggerReverify MUST stay true
-        let batch1 = Array(allOldestFirst.prefix(10))
-        try await store.merge(batch1.map {
-            DownloadResult(ip: $0.ip, port: 443, avgLatencyMs: 380, downloadSpeedMBps: 6.0, colo: "SEA", testedAt: now)
-        }, persist: false)
-        #expect(await store.allEntriesOldestFirst(now: now, onlyOlderThanStaleHours: true).count == 15)
-        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 3, now: now) == true)
+        // Remove one queued IP before batch 2 to ensure deleted entries are skipped cleanly
+        try await store.remove(ip: "104.26.1.12", persist: false)
 
-        // Batch 2 (next 10 IPs refreshed): 5 stale remain -> shouldTriggerReverify MUST stay true
-        let batch2 = await store.pickStaleEntries(batchSize: 10, now: now, onlyOlderThanStaleHours: true)
-        #expect(batch2.count == 10)
-        #expect(batch2.first?.ip == "104.26.1.11")
-        try await store.merge(batch2.map {
-            DownloadResult(ip: $0.ip, port: 443, avgLatencyMs: 380, downloadSpeedMBps: 6.0, colo: "SEA", testedAt: now)
-        }, persist: false)
-        #expect(await store.allEntriesOldestFirst(now: now, onlyOlderThanStaleHours: true).count == 5)
-        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 3, now: now) == true)
+        // Batch 2: 9 entries (10 popped, 1 deleted), 5 remaining
+        let b2 = await scheduler.popNextAutoReverifyBatch(now: now)
+        #expect(b2.count == 9)
+        #expect(!b2.contains(where: { $0.ip == "104.26.1.12" }))
+        #expect(await scheduler.autoReverifyQueueRemainingCount() == 5)
 
-        // Batch 3 (final 5 IPs refreshed): 0 stale remain -> shouldTriggerReverify becomes false
-        let batch3 = await store.pickStaleEntries(batchSize: 10, now: now, onlyOlderThanStaleHours: true)
-        #expect(batch3.count == 5)
-        #expect(batch3.first?.ip == "104.26.1.21")
-        try await store.merge(batch3.map {
-            DownloadResult(ip: $0.ip, port: 443, avgLatencyMs: 380, downloadSpeedMBps: 6.0, colo: "SEA", testedAt: now)
-        }, persist: false)
-        #expect(await store.allEntriesOldestFirst(now: now, onlyOlderThanStaleHours: true).isEmpty)
-        #expect(await scheduler.shouldTriggerReverify(isManual: false, exploreRoundsSinceReverify: 3, now: now) == false)
+        // Batch 3: final 5 entries, 0 remaining -> queue drained cleanly without infinite loop
+        let b3 = await scheduler.popNextAutoReverifyBatch(now: now)
+        #expect(b3.count == 5)
+        #expect(b3.last?.ip == "104.26.1.25")
+        #expect(await scheduler.autoReverifyQueueRemainingCount() == 0)
+    }
 
-        // Lookup by IP list filters deleted entries cleanly
-        try await store.remove(ip: "104.26.1.2", persist: false)
-        let lookedUp = await store.entries(forIPs: ["104.26.1.1", "104.26.1.2", "104.26.1.3"])
-        #expect(lookedUp.map(\.ip) == ["104.26.1.1", "104.26.1.3"])
+    @Test("AppConfig.save restricts config.json permissions to 0600 (owner-only)")
+    func configFileUsesOwnerOnlyPermissions() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CFSpeedPoolConfigPerms-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("config.json")
+        var config = AppConfig()
+        config.vlessShareURI = "vless://secret-uuid@example.com:443?type=ws&security=tls"
+        try config.save(to: fileURL)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let perms = try #require(attrs[.posixPermissions] as? Int)
+        #expect(perms == 0o600)
     }
 
     @Test("LoopScheduler validates VLESS prerequisites before starting")

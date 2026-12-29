@@ -95,7 +95,21 @@ public struct VLESSConfig: Sendable, Equatable {
         guard !trimmed.isEmpty else {
             throw VLESSParseError.emptyURI
         }
-        guard let components = URLComponents(string: trimmed) else {
+
+        // Split off `#remark` first so unencoded spaces, brackets, or CJK/emoji in the remark
+        // never break `URLComponents(string:)`.
+        let uriBody: String
+        let rawRemark: String?
+        if let hashIdx = trimmed.firstIndex(of: "#") {
+            uriBody = String(trimmed[..<hashIdx])
+            let rawFrag = String(trimmed[trimmed.index(after: hashIdx)...])
+            rawRemark = rawFrag.removingPercentEncoding ?? rawFrag
+        } else {
+            uriBody = trimmed
+            rawRemark = nil
+        }
+
+        guard let components = URLComponents(string: uriBody) else {
             throw VLESSParseError.malformedURI
         }
         guard let scheme = components.scheme?.lowercased(), scheme == "vless" else {
@@ -176,7 +190,7 @@ public struct VLESSConfig: Sendable, Equatable {
         let allowInsecureFlag = (params["allowinsecure"] ?? params["insecure"] ?? "").lowercased()
         let allowInsecure = allowInsecureFlag == "1" || allowInsecureFlag == "true"
 
-        let remark = nonEmpty(components.fragment)
+        let remark = nonEmpty(rawRemark)
 
         return VLESSConfig(
             uuid: uuid,

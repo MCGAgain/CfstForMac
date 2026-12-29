@@ -51,6 +51,8 @@ final class AppState {
     private let xrayTester = XrayProxyTester()
     private var sourceManager: IPSourceManager
     private var toastTask: Task<Void, Never>?
+    private var xrayDetectTask: Task<Void, Never>?
+    private var xrayDetectGeneration: UInt64 = 0
 
     init() {
         let loadedConfig = (try? AppConfig.load()) ?? AppConfig()
@@ -214,6 +216,7 @@ final class AppState {
     private func handleProgressUpdate(_ snapshot: TestProgressSnapshot) {
         progress = snapshot
         directCheckStatus = snapshot.directStatus
+        isReverifyingManual = snapshot.isManualReverify
 
         switch snapshot.phase {
         case .idle, .paused, .error:
@@ -285,7 +288,13 @@ final class AppState {
         Task {
             let running = await scheduler.isLoopRunning()
             if running {
+                let alreadyQueued = await scheduler.isManualReverifyActive()
+                if alreadyQueued {
+                    showToast("全池复测已在进行中")
+                    return
+                }
                 await scheduler.triggerReverifyNow()
+                isReverifyingManual = await scheduler.isManualReverifyActive()
                 showToast("已预约全池分批复测（共 \(totalIPs) 个 IP，每批 \(batchSize) 个）")
             } else {
                 isReverifyingManual = true
@@ -531,8 +540,20 @@ final class AppState {
         }
     }
 
-    func refreshXrayBinaryStatus() {
-        detectedXrayInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath)
+    func refreshXrayBinaryStatus(debounceMs: UInt64 = 0) {
+        xrayDetectTask?.cancel()
+        xrayDetectGeneration &+= 1
+        let gen = xrayDetectGeneration
+        let customPath = config.xrayBinaryPath
+        xrayDetectTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+                if Task.isCancelled { return }
+            }
+            let info = await XrayProxyTester.resolveXrayBinaryAsync(customPath: customPath)
+            guard !Task.isCancelled, let self, self.xrayDetectGeneration == gen else { return }
+            self.detectedXrayInfo = info
+        }
     }
 
     func selectXrayBinary(url: URL) {
@@ -544,11 +565,20 @@ final class AppState {
         }
         config.xrayBinaryPath = url.path
         applyConfigChange()
-        refreshXrayBinaryStatus()
-        if let info = detectedXrayInfo {
-            showToast("已选择 Xray：\(info.version ?? url.lastPathComponent)")
-        } else {
-            errorMessage = "所选文件不可执行，请选择有效的 xray 二进制文件"
+        let selectedPath = url.path
+        let fallbackName = url.lastPathComponent
+        xrayDetectTask?.cancel()
+        xrayDetectGeneration &+= 1
+        let gen = xrayDetectGeneration
+        xrayDetectTask = Task { [weak self] in
+            let info = await XrayProxyTester.resolveXrayBinaryAsync(customPath: selectedPath)
+            guard !Task.isCancelled, let self, self.xrayDetectGeneration == gen else { return }
+            self.detectedXrayInfo = info
+            if let info {
+                self.showToast("已选择 Xray：\(info.version ?? fallbackName)")
+            } else {
+                self.errorMessage = "所选文件不可执行，请选择有效的 xray 二进制文件"
+            }
         }
     }
 
@@ -560,7 +590,7 @@ final class AppState {
         }
 
         guard let vless = try? VLESSConfig.parse(config.vlessShareURI),
-              let binaryInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath),
+              let binaryPath = XrayProxyTester.resolveXrayBinaryPath(customPath: config.xrayBinaryPath)?.path,
               let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let downloadURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines))
         else {
@@ -570,12 +600,13 @@ final class AppState {
 
         isTestingVLESSProxy = true
         let sampleIP = entries.first?.ip ?? DirectCheckService.defaultTraceIP
-        let samplePort = config.port
+        let samplePort = vless.port
         vlessTestFeedback = "正在通过物理网卡直连 \(sampleIP):\(samplePort) 启动 Xray 实测…"
 
         let preferredInterface = config.selectedInterfaceName
         let maxSec = min(max(2.0, config.proxyDownloadDurationSec), 5.0)
         let maxMB = min(max(1.0, config.proxyDownloadMaxMB), 15.0)
+        let cachedVersion = detectedXrayInfo?.path == binaryPath ? detectedXrayInfo?.version : nil
         let tester = self.xrayTester
 
         Task { [weak self] in
@@ -587,12 +618,19 @@ final class AppState {
                 return
             }
 
+            let resolvedVersion: String?
+            if let cachedVersion {
+                resolvedVersion = cachedVersion
+            } else {
+                resolvedVersion = await XrayProxyTester.resolveXrayBinaryAsync(customPath: binaryPath)?.version
+            }
+
             do {
                 let res = try await tester.benchmarkCandidateIP(
                     ip: sampleIP,
                     port: samplePort,
                     vlessConfig: vless,
-                    xrayBinaryPath: binaryInfo.path,
+                    xrayBinaryPath: binaryPath,
                     delayURL: delayURL,
                     downloadURL: downloadURL,
                     maxDownloadDurationSec: maxSec,
@@ -603,7 +641,7 @@ final class AppState {
                 let delayStr = String(format: "%.0f", res.realDelayMs)
                 let speedStr = String(format: "%.2f", res.downloadSpeedMBps)
                 let mbStr = String(format: "%.1f", Double(res.bytesReceived) / 1_048_576.0)
-                let ver = binaryInfo.version ?? "Xray"
+                let ver = resolvedVersion ?? "Xray"
                 self.vlessTestFeedback = "可用（\(resolved.info.name) → \(sampleIP):\(samplePort) · 真连接 \(delayStr) ms · \(speedStr) MB/s · 消耗 \(mbStr) MB · \(ver)）"
             } catch {
                 self.vlessTestFeedback = "实测失败：\(error)"

@@ -32,6 +32,7 @@ public struct TestProgressSnapshot: Sendable, Equatable {
     public var phase: LoopPhase
     public var directStatus: DirectCheckStatus
     public var isReverifyRound: Bool
+    public var isManualReverify: Bool
     public var reverifyRemainingCount: Int
     public var lastRoundCompletedAt: Date?
     public var rateLimitWarning: String?
@@ -44,6 +45,7 @@ public struct TestProgressSnapshot: Sendable, Equatable {
         phase: LoopPhase = .idle,
         directStatus: DirectCheckStatus = .unchecked,
         isReverifyRound: Bool = false,
+        isManualReverify: Bool = false,
         reverifyRemainingCount: Int = 0,
         lastRoundCompletedAt: Date? = nil,
         rateLimitWarning: String? = nil,
@@ -55,6 +57,7 @@ public struct TestProgressSnapshot: Sendable, Equatable {
         self.phase = phase
         self.directStatus = directStatus
         self.isReverifyRound = isReverifyRound
+        self.isManualReverify = isManualReverify
         self.reverifyRemainingCount = reverifyRemainingCount
         self.lastRoundCompletedAt = lastRoundCompletedAt
         self.rateLimitWarning = rateLimitWarning

@@ -275,17 +275,22 @@ public struct AppConfig: Codable, Sendable, Equatable {
     }
 
     /// Atomically saves the config to the given URL using a temporary file in the same directory and `replaceItemAt`.
+    /// Restricts file permissions to owner-only (`0600`) because `vlessShareURI` may contain sensitive credentials.
     public func save(to url: URL = AppConfig.defaultFileURL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(self)
-        try AtomicFileWriter.write(data, to: url)
+        try AtomicFileWriter.write(data, to: url, posixPermissions: 0o600)
     }
 }
 
 /// Shared atomic file writer: writes to a temp file in the destination directory, then atomically swaps via `replaceItemAt`.
 public enum AtomicFileWriter {
-    public static func write(_ data: Data, to destinationURL: URL) throws {
+    public static func write(
+        _ data: Data,
+        to destinationURL: URL,
+        posixPermissions: Int? = nil
+    ) throws {
         let fileManager = FileManager.default
         let directoryURL = destinationURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
@@ -293,6 +298,9 @@ public enum AtomicFileWriter {
         let tempURL = directoryURL.appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
         do {
             try data.write(to: tempURL, options: .withoutOverwriting)
+            if let posixPermissions {
+                try fileManager.setAttributes([.posixPermissions: posixPermissions], ofItemAtPath: tempURL.path)
+            }
             _ = try fileManager.replaceItemAt(destinationURL, withItemAt: tempURL)
         } catch {
             try? fileManager.removeItem(at: tempURL)

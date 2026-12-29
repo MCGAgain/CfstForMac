@@ -225,6 +225,8 @@ public final class PhysicalInterfaceTCPRelay: @unchecked Sendable {
             var clientReady = false
             var upstreamReady = false
             var pumpingStarted = false
+            var clientToUpstreamEOF = false
+            var upstreamToClientEOF = false
             var closed = false
         }
         let pairState = PairState()
@@ -250,6 +252,20 @@ public final class PhysicalInterfaceTCPRelay: @unchecked Sendable {
             }
         }
 
+        let markDirectionEOF: @Sendable (Bool) -> Void = { isClientToUpstream in
+            let bothDone: Bool = pairState.lock.withLock {
+                if isClientToUpstream {
+                    pairState.clientToUpstreamEOF = true
+                } else {
+                    pairState.upstreamToClientEOF = true
+                }
+                return pairState.clientToUpstreamEOF && pairState.upstreamToClientEOF
+            }
+            if bothDone {
+                closePair()
+            }
+        }
+
         let maybeStartPumping: @Sendable () -> Void = {
             let shouldStart: Bool = pairState.lock.withLock {
                 guard !pairState.closed, !pairState.pumpingStarted,
@@ -261,8 +277,18 @@ public final class PhysicalInterfaceTCPRelay: @unchecked Sendable {
             }
             guard shouldStart else { return }
 
-            Self.pump(from: client, to: upstream, onClose: closePair)
-            Self.pump(from: upstream, to: client, onClose: closePair)
+            Self.pump(
+                from: client,
+                to: upstream,
+                onEOF: { markDirectionEOF(true) },
+                onError: closePair
+            )
+            Self.pump(
+                from: upstream,
+                to: client,
+                onEOF: { markDirectionEOF(false) },
+                onError: closePair
+            )
         }
 
         client.stateUpdateHandler = { state in
@@ -300,28 +326,40 @@ public final class PhysicalInterfaceTCPRelay: @unchecked Sendable {
     private static func pump(
         from source: NWConnection,
         to destination: NWConnection,
-        onClose: @escaping @Sendable () -> Void
+        onEOF: @escaping @Sendable () -> Void,
+        onError: @escaping @Sendable () -> Void
     ) {
         source.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, error in
             if let data, !data.isEmpty {
                 destination.send(content: data, completion: .contentProcessed { sendError in
                     if sendError != nil {
-                        onClose()
+                        onError()
                         return
                     }
-                    if isComplete || error != nil {
+                    if error != nil {
+                        onError()
+                    } else if isComplete {
                         destination.send(
                             content: nil,
                             contentContext: .finalMessage,
                             isComplete: true,
-                            completion: .contentProcessed { _ in
-                                onClose()
+                            completion: .contentProcessed { finErr in
+                                if finErr != nil {
+                                    onError()
+                                } else {
+                                    onEOF()
+                                }
                             }
                         )
                     } else {
-                        Self.pump(from: source, to: destination, onClose: onClose)
+                        Self.pump(from: source, to: destination, onEOF: onEOF, onError: onError)
                     }
                 })
+                return
+            }
+
+            if error != nil {
+                onError()
                 return
             }
 
@@ -330,19 +368,18 @@ public final class PhysicalInterfaceTCPRelay: @unchecked Sendable {
                     content: nil,
                     contentContext: .finalMessage,
                     isComplete: true,
-                    completion: .contentProcessed { _ in
-                        onClose()
+                    completion: .contentProcessed { finErr in
+                        if finErr != nil {
+                            onError()
+                        } else {
+                            onEOF()
+                        }
                     }
                 )
                 return
             }
 
-            if error != nil {
-                onClose()
-                return
-            }
-
-            Self.pump(from: source, to: destination, onClose: onClose)
+            Self.pump(from: source, to: destination, onEOF: onEOF, onError: onError)
         }
     }
 }

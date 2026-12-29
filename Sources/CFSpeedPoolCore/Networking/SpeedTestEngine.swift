@@ -1,6 +1,12 @@
 import Foundation
 import Network
 
+public enum ReverifyOutcome: Sendable {
+    case succeeded(DownloadResult)
+    case ipFailed
+    case environmentFailed(String)
+}
+
 public actor SpeedTestEngine {
     private let client: BoundNetworkClient
     private let xrayTester: XrayProxyTester
@@ -29,7 +35,13 @@ public actor SpeedTestEngine {
         let testURL = URL(string: config.testURL)
         let pingCount = max(1, config.pingCount)
         let timeoutMs = max(100, config.pingTimeoutMs)
-        let port = config.port
+        let port: Int
+        if config.benchmarkMode == .vlessProxy,
+           let parsedVLESS = try? VLESSConfig.parse(config.vlessShareURI) {
+            port = parsedVLESS.port
+        } else {
+            port = config.port
+        }
         let mode = config.testMode
         let allowedColos = config.effectiveAllowedColos
 
@@ -118,6 +130,7 @@ public actor SpeedTestEngine {
         config: AppConfig,
         interface: NWInterface,
         onRateLimited: (@Sendable (Int) -> Void)? = nil,
+        onProxyError: (@Sendable (String) -> Void)? = nil,
         onProgress: (@Sendable (String, Int, Int) -> Void)? = nil
     ) async -> [DownloadResult] {
         guard !candidates.isEmpty else { return [] }
@@ -136,6 +149,7 @@ public actor SpeedTestEngine {
                 candidates: candidates,
                 config: config,
                 interface: interface,
+                onProxyError: onProxyError,
                 onProgress: onProgress
             )
         }
@@ -213,19 +227,32 @@ public actor SpeedTestEngine {
         candidates: [ProbeResult],
         config: AppConfig,
         interface: NWInterface,
+        onProxyError: (@Sendable (String) -> Void)? = nil,
         onProgress: (@Sendable (String, Int, Int) -> Void)? = nil
     ) async -> [DownloadResult] {
-        guard let vlessConfig = try? VLESSConfig.parse(config.vlessShareURI),
-              let binaryInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath),
-              let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let vlessConfig: VLESSConfig
+        do {
+            vlessConfig = try VLESSConfig.parse(config.vlessShareURI)
+        } catch {
+            onProxyError?("\(error)")
+            return []
+        }
+
+        guard let binary = XrayProxyTester.resolveXrayBinaryPath(customPath: config.xrayBinaryPath) else {
+            onProxyError?(XrayProxyError.xrayBinaryNotFound.description)
+            return []
+        }
+        guard let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let downloadURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines))
         else {
+            onProxyError?("代理测速 URL 配置无效")
             return []
         }
 
         let allowedColos = config.effectiveAllowedColos
         var results: [DownloadResult] = []
         results.reserveCapacity(candidates.count)
+        var lastErrorDescription: String?
 
         let total = candidates.count
         for (index, probe) in candidates.enumerated() {
@@ -235,9 +262,9 @@ public actor SpeedTestEngine {
             do {
                 let proxyResult = try await xrayTester.benchmarkCandidateIP(
                     ip: probe.ip,
-                    port: probe.port,
+                    port: vlessConfig.port,
                     vlessConfig: vlessConfig,
-                    xrayBinaryPath: binaryInfo.path,
+                    xrayBinaryPath: binary.path,
                     delayURL: delayURL,
                     downloadURL: downloadURL,
                     maxDownloadDurationSec: config.proxyDownloadDurationSec,
@@ -256,7 +283,7 @@ public actor SpeedTestEngine {
                 results.append(
                     DownloadResult(
                         ip: probe.ip,
-                        port: probe.port,
+                        port: vlessConfig.port,
                         avgLatencyMs: proxyResult.realDelayMs,
                         lossRate: probe.lossRate,
                         downloadSpeedMBps: proxyResult.downloadSpeedMBps,
@@ -266,10 +293,26 @@ public actor SpeedTestEngine {
                         testedAt: Date()
                     )
                 )
+            } catch let err as XrayProxyError {
+                lastErrorDescription = err.description
+                switch err {
+                case .xrayBinaryNotFound, .xrayLaunchFailed, .xrayStartTimeout:
+                    // Fatal local Xray/config error: surface immediately instead of retrying every IP.
+                    onProxyError?(err.description)
+                    return results
+                case .cancelled:
+                    return results
+                default:
+                    continue
+                }
             } catch {
-                // Skip failed IP and continue serial proxy test queue
+                lastErrorDescription = error.localizedDescription
                 continue
             }
+        }
+
+        if results.isEmpty, let lastErrorDescription, !Task.isCancelled {
+            onProxyError?("VLESS 实测本轮全部失败（\(lastErrorDescription)），请检查节点链接、端口或 VPS 状态")
         }
 
         return results
@@ -283,12 +326,45 @@ public actor SpeedTestEngine {
         config: AppConfig,
         interface: NWInterface
     ) async -> DownloadResult? {
+        switch await reverifySingleWithOutcome(ip: ip, port: port, config: config, interface: interface) {
+        case .succeeded(let result):
+            return result
+        case .ipFailed, .environmentFailed:
+            return nil
+        }
+    }
+
+    public func reverifySingleWithOutcome(
+        ip: String,
+        port: Int,
+        config: AppConfig,
+        interface: NWInterface
+    ) async -> ReverifyOutcome {
         let allowedColos = config.effectiveAllowedColos
         let testURL = URL(string: config.testURL)
 
+        let parsedVLESS: VLESSConfig?
+        let resolvedXrayPath: String?
+        if config.benchmarkMode == .vlessProxy {
+            do {
+                parsedVLESS = try VLESSConfig.parse(config.vlessShareURI)
+            } catch {
+                return .environmentFailed("\(error)")
+            }
+            guard let binary = XrayProxyTester.resolveXrayBinaryPath(customPath: config.xrayBinaryPath) else {
+                return .environmentFailed(XrayProxyError.xrayBinaryNotFound.description)
+            }
+            resolvedXrayPath = binary.path
+        } else {
+            parsedVLESS = nil
+            resolvedXrayPath = nil
+        }
+
+        let effectivePort = parsedVLESS?.port ?? port
+
         let probe = await Self.probeSingleIP(
             ip: ip,
-            port: port,
+            port: effectivePort,
             mode: config.testMode,
             testURL: testURL,
             pingCount: max(1, config.pingCount),
@@ -299,21 +375,21 @@ public actor SpeedTestEngine {
         )
 
         guard probe.isSuccess, probe.lossRate <= max(config.maxLossRate, 0.5) else {
-            return nil
+            return .ipFailed
         }
         if !allowedColos.isEmpty {
             guard let colo = probe.colo?.uppercased(), allowedColos.contains(colo) else {
-                return nil
+                return .ipFailed
             }
         }
 
         switch config.benchmarkMode {
         case .directHTTP:
-            guard let testURL else { return nil }
+            guard let testURL else { return .environmentFailed("测速 URL 格式无效") }
             do {
                 let download = try await client.downloadSpeedTest(
                     ip: ip,
-                    port: port,
+                    port: effectivePort,
                     url: testURL,
                     avgLatencyMs: probe.avgLatencyMs,
                     lossRate: probe.lossRate,
@@ -324,30 +400,30 @@ public actor SpeedTestEngine {
                     maxRedirects: 3,
                     interface: interface
                 )
-                guard download.bytesReceived > 0 else { return nil }
+                guard download.bytesReceived > 0 else { return .ipFailed }
                 if !allowedColos.isEmpty {
-                    guard allowedColos.contains(download.colo.uppercased()) else { return nil }
+                    guard allowedColos.contains(download.colo.uppercased()) else { return .ipFailed }
                 }
-                return download
+                return .succeeded(download)
             } catch {
-                return nil
+                return .ipFailed
             }
 
         case .vlessProxy:
-            guard let vlessConfig = try? VLESSConfig.parse(config.vlessShareURI),
-                  let binaryInfo = XrayProxyTester.resolveXrayBinary(customPath: config.xrayBinaryPath),
+            guard let vlessConfig = parsedVLESS,
+                  let xrayPath = resolvedXrayPath,
                   let delayURL = URL(string: config.proxyDelayURL.trimmingCharacters(in: .whitespacesAndNewlines)),
                   let downloadURL = URL(string: config.proxyDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines))
             else {
-                return nil
+                return .environmentFailed("VLESS 代理配置不完整")
             }
 
             do {
                 let proxyResult = try await xrayTester.benchmarkCandidateIP(
                     ip: ip,
-                    port: port,
+                    port: effectivePort,
                     vlessConfig: vlessConfig,
-                    xrayBinaryPath: binaryInfo.path,
+                    xrayBinaryPath: xrayPath,
                     delayURL: delayURL,
                     downloadURL: downloadURL,
                     maxDownloadDurationSec: config.proxyDownloadDurationSec,
@@ -355,21 +431,30 @@ public actor SpeedTestEngine {
                     delayTimeoutSec: max(5.0, Double(config.pingTimeoutMs) * 3.0 / 1000.0),
                     interface: interface
                 )
-                guard proxyResult.bytesReceived > 0 else { return nil }
+                guard proxyResult.bytesReceived > 0 else { return .ipFailed }
                 let colo = probe.colo?.uppercased() ?? "N/A"
-                return DownloadResult(
-                    ip: ip,
-                    port: port,
-                    avgLatencyMs: proxyResult.realDelayMs,
-                    lossRate: probe.lossRate,
-                    downloadSpeedMBps: proxyResult.downloadSpeedMBps,
-                    colo: colo,
-                    bytesReceived: proxyResult.bytesReceived,
-                    elapsedSeconds: proxyResult.elapsedSeconds,
-                    testedAt: Date()
+                return .succeeded(
+                    DownloadResult(
+                        ip: ip,
+                        port: effectivePort,
+                        avgLatencyMs: proxyResult.realDelayMs,
+                        lossRate: probe.lossRate,
+                        downloadSpeedMBps: proxyResult.downloadSpeedMBps,
+                        colo: colo,
+                        bytesReceived: proxyResult.bytesReceived,
+                        elapsedSeconds: proxyResult.elapsedSeconds,
+                        testedAt: Date()
+                    )
                 )
+            } catch let err as XrayProxyError {
+                switch err {
+                case .xrayBinaryNotFound, .xrayLaunchFailed, .xrayStartTimeout:
+                    return .environmentFailed(err.description)
+                default:
+                    return .ipFailed
+                }
             } catch {
-                return nil
+                return .ipFailed
             }
         }
     }
