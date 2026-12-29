@@ -32,7 +32,7 @@
 
 ## 下载与运行
 
-1. 前往 [Releases](https://github.com/MCGAgain/CfstForMac/releases) 下载 `CFSpeedPool-v1.2.2-arm64.zip` 并解压得到 `CFSpeedPool.app`。
+1. 前往 [Releases](https://github.com/MCGAgain/CfstForMac/releases) 下载 `CFSpeedPool-v1.2.3-arm64.zip` 并解压得到 `CFSpeedPool.app`。
 2. 将 `CFSpeedPool.app` 拖入 `/Applications`（或任意目录）。
 3. 本应用采用 **Ad-hoc 签名**（未经过 Apple Developer 公证）。首次打开前，如遇到 macOS Gatekeeper 提示“无法验证开发者”或“已损坏”，请在终端执行以下命令移除隔离属性后再打开：
 

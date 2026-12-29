@@ -64,6 +64,73 @@ struct HTTPParsingTests {
     }
 }
 
+@Suite("Steady-State Download Speed Calculation")
+struct SteadySpeedCalculationTests {
+    @Test("Excludes 2s TCP slow-start warmup to measure steady-state speed (~6.0 MB/s)")
+    func excludesSlowStartWarmup() {
+        let mib: Double = 1_048_576.0
+        let warmupBytes = Int64(0.8 * mib)
+        let postWarmupBytes = Int64(48.0 * mib)
+        let totalBytes = warmupBytes + postWarmupBytes
+
+        let speed = BoundNetworkClient.computeSteadySpeedMBps(
+            totalBytes: totalBytes,
+            totalElapsed: 10.0,
+            warmupBytes: warmupBytes,
+            warmupElapsed: 2.0
+        )
+
+        #expect(abs(speed - 6.0) < 0.001)
+    }
+
+    @Test("Falls back to overall speed when download finishes before warmup completes")
+    func fastCompletionBeforeWarmupFallsBackToOverall() {
+        let totalBytes = Int64(12 * 1_048_576)
+        let speed = BoundNetworkClient.computeSteadySpeedMBps(
+            totalBytes: totalBytes,
+            totalElapsed: 1.2,
+            warmupBytes: nil,
+            warmupElapsed: nil
+        )
+
+        #expect(abs(speed - 10.0) < 0.001)
+
+        // Also falls back if post-warmup window is shorter than 1.0s
+        let shortPostWarmupSpeed = BoundNetworkClient.computeSteadySpeedMBps(
+            totalBytes: totalBytes,
+            totalElapsed: 2.4,
+            warmupBytes: Int64(8 * 1_048_576),
+            warmupElapsed: 2.0
+        )
+        #expect(abs(shortPostWarmupSpeed - 5.0) < 0.001)
+    }
+
+    @Test("Falls back cleanly without negative or NaN when zero bytes arrive after warmup")
+    func zeroBytesAfterWarmupFallsBackCleanly() {
+        let warmupBytes = Int64(2 * 1_048_576)
+        let stalledSpeed = BoundNetworkClient.computeSteadySpeedMBps(
+            totalBytes: warmupBytes,
+            totalElapsed: 10.0,
+            warmupBytes: warmupBytes,
+            warmupElapsed: 2.0
+        )
+
+        #expect(stalledSpeed.isFinite)
+        #expect(stalledSpeed >= 0.0)
+        #expect(abs(stalledSpeed - 0.2) < 0.001)
+
+        let zeroTotalSpeed = BoundNetworkClient.computeSteadySpeedMBps(
+            totalBytes: 0,
+            totalElapsed: 10.0,
+            warmupBytes: 0,
+            warmupElapsed: 2.0
+        )
+
+        #expect(zeroTotalSpeed.isFinite)
+        #expect(zeroTotalSpeed == 0.0)
+    }
+}
+
 @Suite("DirectCheckService & InterfaceDetector")
 struct DirectCheckAndInterfaceTests {
     @Test("Parses /cdn-cgi/trace and evaluates direct vs proxySuspected")

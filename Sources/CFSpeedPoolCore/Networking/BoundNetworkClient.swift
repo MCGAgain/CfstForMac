@@ -547,6 +547,23 @@ public struct BoundNetworkClient: Sendable {
 
     // MARK: - Stage 2 Serial Download Speed Test
 
+    /// Computes steady-state download speed in MB/s by excluding the initial TCP slow-start warmup window
+    /// when enough post-warmup measurement duration and bytes are available, falling back to overall speed otherwise.
+    public static func computeSteadySpeedMBps(
+        totalBytes: Int64,
+        totalElapsed: Double,
+        warmupBytes: Int64?,
+        warmupElapsed: Double?
+    ) -> Double {
+        let overall = Double(max(0, totalBytes)) / max(0.001, totalElapsed) / 1_048_576.0
+        if let wb = warmupBytes, let we = warmupElapsed,
+           totalElapsed - we >= 1.0,
+           totalBytes > wb {
+            return Double(totalBytes - wb) / (totalElapsed - we) / 1_048_576.0
+        }
+        return overall
+    }
+
     public func downloadSpeedTest(
         ip: String,
         port: Int = 443,
@@ -622,9 +639,12 @@ public struct BoundNetworkClient: Sendable {
                 // Stream response body up to durationSec
                 let downloadStart = DispatchTime.now()
                 let effectiveDuration = max(0.5, durationSec)
+                let warmupSec = min(2.0, effectiveDuration * 0.25)
                 let deadlineNs = downloadStart.uptimeNanoseconds + UInt64(effectiveDuration * 1_000_000_000.0)
 
                 var totalBodyBytes: Int64 = 0
+                var warmupBytes: Int64?
+                var warmupElapsed: Double?
                 var chunkedCounter = ChunkedBodyCounter(maxCaptureBytes: 0)
 
                 if !leftover.isEmpty {
@@ -669,13 +689,26 @@ public struct BoundNetworkClient: Sendable {
                         }
                     }
 
+                    if warmupBytes == nil {
+                        let postChunkElapsed = elapsedSeconds(since: downloadStart)
+                        if postChunkElapsed >= warmupSec {
+                            warmupBytes = totalBodyBytes
+                            warmupElapsed = postChunkElapsed
+                        }
+                    }
+
                     if isComplete { break }
                 }
 
                 connection.cancel()
 
                 let finalElapsed = max(0.001, elapsedSeconds(since: downloadStart))
-                let speedMBps = Double(totalBodyBytes) / finalElapsed / 1_048_576.0
+                let speedMBps = Self.computeSteadySpeedMBps(
+                    totalBytes: totalBodyBytes,
+                    totalElapsed: finalElapsed,
+                    warmupBytes: warmupBytes,
+                    warmupElapsed: warmupElapsed
+                )
 
                 return DownloadResult(
                     ip: ip,
@@ -895,7 +928,7 @@ public struct BoundNetworkClient: Sendable {
                 box.lock.unlock()
                 queue.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timer)
 
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 262144) { data, _, isComplete, error in
                     if let error {
                         if treatErrorAsEOF {
                             box.finish(with: .success((data, true)))
