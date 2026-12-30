@@ -167,6 +167,8 @@ struct PhysicalInterfaceTCPRelayTests {
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcpOpts)
+        params.allowLocalEndpointReuse = true
+        params.preferNoProxies = true
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let serverListener = try NWListener(using: params)
         let serverQueue = DispatchQueue(label: "CFSpeedPool.HalfCloseTestServer")
@@ -222,6 +224,7 @@ struct PhysicalInterfaceTCPRelayTests {
 
         let clientParams = NWParameters.tcp
         clientParams.preferNoProxies = true
+        clientParams.prohibitedInterfaceTypes = [.other]
         let clientConn = NWConnection(
             to: .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: relayPort)!),
             using: clientParams

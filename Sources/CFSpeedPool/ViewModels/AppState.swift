@@ -487,15 +487,18 @@ final class AppState {
             var fetchedText: String?
 
             if let resolved = await InterfaceDetector.resolveNWInterface(preferredName: config.selectedInterfaceName) {
-                if let resp = try? await networkClient.httpGetText(
-                    ip: DirectCheckService.defaultTraceIP,
-                    port: 443,
-                    host: DirectCheckService.defaultTraceHost,
-                    path: "/ips-v4",
-                    timeoutMs: 8000,
-                    interface: resolved.interface
-                ), resp.header.statusCode == 200 {
-                    fetchedText = resp.body
+                for candidateIP in DirectCheckService.fallbackTraceIPs {
+                    if let resp = try? await networkClient.httpGetText(
+                        ip: candidateIP,
+                        port: 443,
+                        host: DirectCheckService.defaultTraceHost,
+                        path: "/ips-v4",
+                        timeoutMs: 4000,
+                        interface: resolved.interface
+                    ), resp.header.statusCode == 200 {
+                        fetchedText = resp.body
+                        break
+                    }
                 }
             }
 
@@ -662,6 +665,16 @@ final class AppState {
 
         let port = config.port
         let preferredInterface = config.selectedInterfaceName
+        let candidateIPs: [String] = {
+            var list: [String] = []
+            if let topIP = entries.first?.ip {
+                list.append(topIP)
+            }
+            for ip in DirectCheckService.fallbackTraceIPs where !list.contains(ip) {
+                list.append(ip)
+            }
+            return list
+        }()
 
         Task {
             defer { isTestingURL = false }
@@ -670,19 +683,25 @@ final class AppState {
                 return
             }
 
-            do {
-                let result = try await networkClient.downloadSpeedTest(
-                    ip: DirectCheckService.defaultTraceIP,
-                    port: port,
-                    url: url,
-                    durationSec: 3.0,
-                    interface: resolved.interface
-                )
-                let speedStr = String(format: "%.2f", result.downloadSpeedMBps)
-                testURLFeedback = "可用（\(resolved.info.name) · \(result.colo) · \(speedStr) MB/s）"
-            } catch {
-                testURLFeedback = "测速失败：\(error)"
+            var lastError: Error?
+            for candidateIP in candidateIPs {
+                do {
+                    let result = try await networkClient.downloadSpeedTest(
+                        ip: candidateIP,
+                        port: port,
+                        url: url,
+                        durationSec: 3.0,
+                        interface: resolved.interface
+                    )
+                    let speedStr = String(format: "%.2f", result.downloadSpeedMBps)
+                    testURLFeedback = "可用（\(resolved.info.name) · \(result.colo) · \(speedStr) MB/s）"
+                    return
+                } catch {
+                    lastError = error
+                    continue
+                }
             }
+            testURLFeedback = "测速失败：\(lastError.map { "\($0)" } ?? "所有备用节点均不可达")"
         }
     }
 

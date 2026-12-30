@@ -370,26 +370,35 @@ struct LiveIntegrationSmokeTests {
         }
     }
 
-    @Test("BoundNetworkClient performs bound 1MB download from 104.16.252.175:443 with CF-Ray")
+    @Test("BoundNetworkClient performs bound 1MB download from Cloudflare edge with CF-Ray")
     func liveBoundDownloadSmoke() async throws {
         let resolved = try #require(await InterfaceDetector.resolveNWInterface())
         let client = BoundNetworkClient()
         let url = try #require(URL(string: "https://speed.cloudflare.com/__down?bytes=1000000"))
 
-        let tcpMs = try await client.tcpPing(ip: "104.16.252.175", port: 443, timeoutMs: 3000, interface: resolved.interface)
-        #expect(tcpMs > 0.0 && tcpMs < 3000.0)
+        var chosenIP: String?
+        var chosenMs: Double = 0
+        for candidate in DirectCheckService.fallbackTraceIPs {
+            if let ms = try? await client.tcpPing(ip: candidate, port: 443, timeoutMs: 3000, interface: resolved.interface),
+               ms > 0.0 && ms < 3000.0 {
+                chosenIP = candidate
+                chosenMs = ms
+                break
+            }
+        }
+        let targetIP = try #require(chosenIP, "No fallback Cloudflare edge IP responded to TCPing")
 
         let result = try await client.downloadSpeedTest(
-            ip: "104.16.252.175",
+            ip: targetIP,
             port: 443,
             url: url,
-            avgLatencyMs: tcpMs,
+            avgLatencyMs: chosenMs,
             lossRate: 0.0,
             durationSec: 8.0,
             interface: resolved.interface
         )
 
-        #expect(result.ip == "104.16.252.175")
+        #expect(result.ip == targetIP)
         #expect(result.bytesReceived == 1_000_000)
         #expect(result.downloadSpeedMBps > 0.0)
         #expect(result.colo != "N/A")

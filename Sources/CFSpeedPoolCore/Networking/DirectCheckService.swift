@@ -16,7 +16,16 @@ public struct TraceInfo: Sendable, Equatable {
 }
 
 public struct DirectCheckService: Sendable {
-    public static let defaultTraceIP = "104.16.252.175"
+    public static let defaultTraceIP = "172.66.44.217"
+    /// Cross-subnet Cloudflare edge IPs used sequentially so a single ISP-throttled IP
+    /// never blocks direct-exit verification.
+    public static let fallbackTraceIPs: [String] = [
+        "172.66.44.217",
+        "104.21.0.155",
+        "162.159.135.42",
+        "104.18.32.7",
+        "104.16.252.175"
+    ]
     public static let defaultTraceHost = "www.cloudflare.com"
     public static let defaultTracePath = "/cdn-cgi/trace"
 
@@ -84,12 +93,14 @@ public struct DirectCheckService: Sendable {
         )
     }
 
-    /// Performs a live direct-exit check against `104.16.252.175:443` (`/cdn-cgi/trace`) via the bound physical interface.
+    /// Performs a live direct-exit check against Cloudflare `/cdn-cgi/trace` via the bound physical interface,
+    /// failing over across multiple Cloudflare subnets if any single edge IP is unreachable.
     public func checkDirect(
         config: AppConfig,
         interface: NWInterface? = nil,
         interfaceName: String? = nil,
-        timeoutMs: Int = 6000
+        timeoutMs: Int = 6000,
+        traceIPs: [String] = DirectCheckService.fallbackTraceIPs
     ) async -> DirectCheckStatus {
         let resolvedInterface: NWInterface
         let resolvedName: String
@@ -105,32 +116,46 @@ public struct DirectCheckService: Sendable {
             resolvedName = resolved.info.name
         }
 
-        do {
-            let response = try await client.httpGetText(
-                ip: Self.defaultTraceIP,
-                port: 443,
-                host: Self.defaultTraceHost,
-                path: Self.defaultTracePath,
-                timeoutMs: timeoutMs,
-                interface: resolvedInterface
-            )
+        let candidates = traceIPs.isEmpty ? [Self.defaultTraceIP] : traceIPs
+        let perIPTimeoutMs = candidates.count > 1 ? max(1500, min(timeoutMs, 3500)) : max(1000, timeoutMs)
+        var lastErrorMessage = "未知错误"
 
-            guard response.header.statusCode == 200 else {
-                return .failed(message: "直连校验返回 HTTP \(response.header.statusCode)")
+        for candidateIP in candidates {
+            if Task.isCancelled {
+                return .failed(message: "直连校验已取消")
             }
+            do {
+                let response = try await client.httpGetText(
+                    ip: candidateIP,
+                    port: 443,
+                    host: Self.defaultTraceHost,
+                    path: Self.defaultTracePath,
+                    timeoutMs: perIPTimeoutMs,
+                    interface: resolvedInterface
+                )
 
-            guard let trace = Self.parseTrace(response.body) else {
-                return .failed(message: "无法解析 /cdn-cgi/trace 响应")
+                guard response.header.statusCode == 200 else {
+                    lastErrorMessage = "直连校验返回 HTTP \(response.header.statusCode) (\(candidateIP))"
+                    continue
+                }
+
+                guard let trace = Self.parseTrace(response.body) else {
+                    lastErrorMessage = "无法解析 /cdn-cgi/trace 响应 (\(candidateIP))"
+                    continue
+                }
+
+                return Self.evaluate(
+                    trace: trace,
+                    interfaceName: resolvedName,
+                    expectedCountryCode: config.expectedCountryCode,
+                    checkDirectBeforeTest: config.checkDirectBeforeTest
+                )
+            } catch {
+                lastErrorMessage = "直连校验失败: \(error)"
+                continue
             }
-
-            return Self.evaluate(
-                trace: trace,
-                interfaceName: resolvedName,
-                expectedCountryCode: config.expectedCountryCode,
-                checkDirectBeforeTest: config.checkDirectBeforeTest
-            )
-        } catch {
-            return .failed(message: "直连校验失败: \(error)")
         }
+
+        return .failed(message: lastErrorMessage)
     }
 }
